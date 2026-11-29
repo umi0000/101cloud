@@ -364,14 +364,24 @@ func reserveWindow(db *gorm.DB, ac, p, s row, t time.Time, strict bool) error {
 	}
 	return nil
 }
+
+// Use the session/status range so settled history is never scanned or locked
+// by an existence check. Keep this a current read under the account lock.
+func sessionHasCharge(db *gorm.DB, sessionID any, condition string, args ...any) (bool, error) {
+	var charge struct{ ID uint64 }
+	result := db.Table("usage_charges FORCE INDEX (ix_usage_charges_session_status)").Clauses(clause.Locking{Strength: "UPDATE"}).
+		Select("id").Where("session_id=?", sessionID).Where(condition, args...).Limit(1).Find(&charge)
+	return result.RowsAffected != 0, result.Error
+}
+
 func releaseReservations(db *gorm.DB, s row, t time.Time) error {
 	// A deferred chunk must not release the old owner's funds for new usage,
 	// especially once the underlying bucket has expired.
-	var unpaid int64
-	if e := db.Clauses(clause.Locking{Strength: "UPDATE"}).Table("usage_charges").Where("session_id=? AND status IN ('pending','insufficient') AND expected_pt>settled_pt", s["id"]).Count(&unpaid).Error; e != nil {
+	unpaid, e := sessionHasCharge(db, s["id"], "status IN ('pending','insufficient') AND expected_pt>settled_pt")
+	if e != nil {
 		return e
 	}
-	if unpaid > 0 {
+	if unpaid {
 		return nil
 	}
 	rs, e := rows(db.Clauses(clause.Locking{Strength: "UPDATE"}).Order("id").Limit(settlementChunkSize), "credit_reservations", "session_id = ? AND status = 'held'", s["id"])
@@ -506,11 +516,11 @@ func payCharge(db *gorm.DB, ac, s, charge row, t time.Time) error {
 		return e
 	}
 	funds.free = decimal.Max(decimal.Zero, funds.free.Sub(dec(prior.Amount)))
-	var ownedDebt int64
-	if e = db.Clauses(clause.Locking{Strength: "UPDATE"}).Table("usage_charges").Where("session_id=? AND status='insufficient' AND id<?", s["id"], charge["id"]).Count(&ownedDebt).Error; e != nil {
+	ownedDebt, e := sessionHasCharge(db, s["id"], "status='insufficient' AND id<?", charge["id"])
+	if e != nil {
 		return e
 	}
-	if ownedDebt > 0 {
+	if ownedDebt {
 		delete(funds.reservations, platform.Uint(s["id"]))
 	}
 	return funds.pay(db, ac, s, charge, t)

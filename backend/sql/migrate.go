@@ -176,6 +176,25 @@ func legacyGuard(ctx context.Context, db *gorm.DB) error {
 	}
 	return nil
 }
+func usageChargeSessionStatusIndex(db *gorm.DB) (bool, error) {
+	var columns []struct {
+		ColumnName string
+		Usable     bool
+	}
+	err := db.Raw(`SELECT COALESCE(column_name, '') AS column_name,
+		COALESCE(sub_part IS NULL AND collation='A' AND non_unique=1 AND index_type='BTREE' AND is_visible='YES', FALSE) AS usable
+		FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='usage_charges'
+		AND index_name='ix_usage_charges_session_status' ORDER BY seq_in_index`).Scan(&columns).Error
+	if err != nil || len(columns) == 0 {
+		return false, err
+	}
+	if len(columns) != 2 || columns[0].ColumnName != "session_id" || columns[1].ColumnName != "status" ||
+		!columns[0].Usable || !columns[1].Usable {
+		return false, errors.New("ix_usage_charges_session_status exists but is not a visible nonunique BTREE on (session_id, status); inspect it before migrating")
+	}
+	return true, nil
+}
+
 func Up(ctx context.Context, db *gorm.DB) error {
 	return db.WithContext(ctx).Connection(func(conn *gorm.DB) error {
 		var locked int
@@ -229,6 +248,8 @@ func Up(ctx context.Context, db *gorm.DB) error {
 						}
 					}
 				}
+			} else if name == "migrations/20261129_00_usage_charge_session_status.sql" {
+				skip, e = usageChargeSessionStatusIndex(conn)
 			}
 			if e != nil {
 				return e
