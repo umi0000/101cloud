@@ -318,15 +318,21 @@ func registerAdmin(a *platform.App, admin *gin.RouterGroup) {
 		if err != nil {
 			return nil, err
 		}
-		if _, err := platform.Get(platform.DB(c, a), "users", id, false); err != nil {
+		db := platform.DB(c, a)
+		if _, err := platform.Get(db, "users", id, false); err != nil {
 			return nil, err
 		}
-		row, err := getLimits(platform.DB(c, a), id, false)
+		row, err := getLimits(db, id, false)
+		if err != nil {
+			return nil, err
+		}
+		out := limitsDTO(row)
+		out["disk_quota"], err = adminDiskQuotaBreakdown(db, id, platform.Uint(row["max_disk_bytes"]))
 		if err != nil {
 			return nil, err
 		}
 		platform.SetETag(c, row)
-		return limitsDTO(row), nil
+		return out, nil
 	}))
 	admin.PUT("/users/:id/limits", platform.Handle(func(c *gin.Context) (any, error) {
 		id, err := platform.ID(c, "id")

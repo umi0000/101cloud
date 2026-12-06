@@ -132,7 +132,7 @@ export function useAction() {
 
   async function run<R>(
     fn: (key: string) => Promise<R>,
-    options: { onConflict?: () => Promise<void> | void; success?: string } = {},
+    options: { onConflict?: () => Promise<void> | void; onError?: (error: unknown) => void; success?: string } = {},
   ): Promise<R | undefined> {
     if (pending.value) return undefined;
     key ??= newIdempotencyKey();
@@ -149,7 +149,7 @@ export function useAction() {
       if (error instanceof ApiError && error.code === 'revision_conflict') {
         await options.onConflict?.();
       }
-      errorToast(error);
+      (options.onError ?? errorToast)(error);
       return undefined;
     } finally {
       pending.value = false;

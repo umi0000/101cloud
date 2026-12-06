@@ -57,6 +57,10 @@ func confirmedCreationFailure(cause error) error {
 }
 
 func creationDefiniteError(cause error) bool {
+	var failure *platform.NativeOperationError
+	if errors.As(cause, &failure) {
+		return true
+	}
 	if cause == nil {
 		return false
 	}
@@ -69,6 +73,100 @@ func creationDefiniteError(cause error) bool {
 		return true
 	}
 	return false
+}
+
+// Older initialization workers recorded the validated, nonzero process exit in
+// the safe error details. A failed status alone is not proof of a native exit.
+func provenLegacyInitializationFailure(step platform.Row) bool {
+	key := platform.Text(step["step_key"])
+	if !initializationStage(key) || platform.Text(step["status"]) != "failed" || !strings.HasPrefix(platform.Text(step["error_code"]), "initialization_") {
+		return false
+	}
+	e := platform.StoredTaskError(step["result_redacted"], "failed", platform.Text(step["error_code"]))
+	d := object(e["details"])
+	exit, ok := d["exit_code"].(float64)
+	return platform.Text(d["stage"]) == key && ok && exit >= 1 && exit <= 255 && exit == float64(int(exit))
+}
+
+func retainedInitializationExit(step platform.Row) (int64, bool) {
+	if !initializationStage(platform.Text(step["step_key"])) || platform.Text(step["operation_id"]) == "" {
+		return 0, false
+	}
+	var evidence struct {
+		Exit int64 `json:"native_initialization_exit_code"`
+	}
+	if json.Unmarshal([]byte(platform.Text(step["result_redacted"])), &evidence) != nil || evidence.Exit < 1 || evidence.Exit > 255 {
+		return 0, false
+	}
+	return evidence.Exit, true
+}
+
+func creationOperationRef(step, instance platform.Row) (string, error) {
+	if node := platform.Uint(step["node_id"]); node != 0 && node != platform.Uint(instance["node_id"]) {
+		return "", unresolvedStuckSubmission()
+	}
+	op := platform.Text(step["operation_id"])
+	if platform.Text(step["step_key"]) == "gpu.configure" && !strings.HasPrefix(op, "/1.0/operations/") {
+		op = "/1.0/operations/" + url.PathEscape(op)
+	}
+	ref, err := url.Parse(op)
+	if err != nil || ref.IsAbs() || ref.Host != "" || ref.Fragment != "" || !strings.HasPrefix(ref.Path, "/1.0/operations/") {
+		return "", unresolvedStuckSubmission()
+	}
+	if id := strings.TrimPrefix(ref.Path, "/1.0/operations/"); id == "" || id == "." || id == ".." || strings.Contains(id, "/") {
+		return "", unresolvedStuckSubmission()
+	}
+	project := platform.Text(instance["project_name"])
+	q, err := url.ParseQuery(ref.RawQuery)
+	if err != nil || (q.Get("project") != "" && q.Get("project") != project) {
+		return "", unresolvedStuckSubmission()
+	}
+	q.Set("project", project)
+	ref.RawQuery = q.Encode()
+	return ref.String(), nil
+}
+
+func cleanupMissingTerminalProof() error {
+	return platform.EDetails(409, "cleanup_native_terminal_proof_missing", "Incus 已找不到原操作，而平台没有保留其已结束的证据。清理尚未完成，资源仍保留。", platform.Row{"reason": "missing_native_terminal_evidence", "action": "请管理员核对节点的原生操作记录，确认并恢复缺失证据后协调此清理任务；不要重放原任务或仅凭 404 释放资源。"})
+}
+
+const creationCleanupProofAttempts = 5
+
+func creationCleanupRetryDelay(attempt uint64) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
+	return min(15*time.Minute, 30*time.Second<<min(attempt-1, 5))
+}
+
+func creationCleanupPublicError(cause error, attempt uint64, now time.Time) error {
+	public := platform.PublicError(cause, true)
+	code := platform.Text(public["code"])
+	details := object(public["details"])
+	next := now.Add(creationCleanupRetryDelay(attempt))
+	switch code {
+	case "cleanup_native_submission_unknown", "cleanup_native_terminal_proof_missing", "gpu_reclamation_unverified", "cleanup_identity_unverified":
+		if attempt >= creationCleanupProofAttempts {
+			details["requires_admin_reconcile"] = true
+			next = time.Time{}
+		}
+	case "operation_failed":
+		if details["reason"] == "native_operation_terminal_non_success" && attempt >= creationCleanupProofAttempts {
+			details["requires_admin_reconcile"] = true
+			details["action"] = "请管理员核对 Incus 当前状态，确认清理目标符合安全条件后协调原清理任务；不要重放已失败的节点请求。"
+			next = time.Time{}
+		}
+	}
+	if !next.IsZero() {
+		details["retry_after"] = next.UTC().Format(time.RFC3339Nano)
+	}
+	safe := platform.EDetails(409, code, platform.Text(public["message"]), details)
+	return platform.UnknownUntil(safe, next)
+}
+
+func creationCleanupRequiresAdmin(task platform.Row) bool {
+	e := platform.StoredTaskError(task["result_redacted"], platform.Text(task["status"]), platform.Text(task["error_code"]))
+	return object(e["details"])["requires_admin_reconcile"] == true
 }
 
 func markFailedCreation(ctx context.Context, a *platform.App, j platform.Job, cause error, definite bool) error {
@@ -119,12 +217,20 @@ func markFailedCreation(ctx context.Context, a *platform.App, j platform.Job, ca
 		if platform.Uint(source["id"]) != j.ID && platform.Text(source["status"]) == "running" {
 			return nil
 		}
-		var failedSteps int64
-		if err = db.Table("task_steps").Where("task_id=? AND status='failed' AND step_key IN ?", source["id"], []string{"init.template", "login.cloud-ready", "init.cloud-ready"}).Count(&failedSteps).Error; err != nil {
-			return err
+		if !definite && !creationDefiniteError(cause) {
+			var failedSteps []platform.Row
+			if err = db.Table("task_steps").Where("task_id=? AND status='failed' AND step_key IN ?", source["id"], []string{"init.template", "login.cloud-ready", "init.cloud-ready"}).Find(&failedSteps).Error; err != nil {
+				return err
+			}
+			for _, step := range failedSteps {
+				if _, proven := retainedInitializationExit(step); proven || provenLegacyInitializationFailure(step) {
+					definite = true
+					break
+				}
+			}
 		}
 		releasedPreflight := platform.Text(r["provisioning_state"]) == "failed" && platform.Text(r["incus_uuid"]) == "" && platform.Bool(object(r["incus_config_snapshot"])["creation_reservations_released"])
-		known := definite || creationDefiniteError(cause) || failedSteps > 0 || releasedPreflight
+		known := definite || creationDefiniteError(cause) || releasedPreflight
 		if !known {
 			return nil
 		}
@@ -144,6 +250,10 @@ func markFailedCreation(ctx context.Context, a *platform.App, j platform.Job, ca
 		}
 		taskChanges := platform.Row{"is_instance_mutation": false, "revision": gorm.Expr("revision+1")}
 		if platform.Text(source["status"]) != "running" {
+			if native := platform.PublicError(cause, false); object(native["details"])["reason"] == "native_operation_terminal_non_success" {
+				taskChanges["error_code"] = native["code"]
+				taskChanges["result_redacted"] = gorm.Expr("JSON_SET(COALESCE(result_redacted, JSON_OBJECT()), '$.error', JSON_EXTRACT(?, '$'))", jsonText(native))
+			}
 			taskChanges["status"] = "failed"
 			taskChanges["finished_at"] = now
 		}
@@ -170,19 +280,31 @@ func pollFailedCreations(ctx context.Context, a *platform.App) error {
 		if cause != nil {
 			safeCause = platform.EDetails(409, platform.Text(cause["code"]), platform.Text(cause["message"]), platform.Row(object(cause["details"])))
 		}
-		if !definite && !creationDefiniteError(safeCause) {
+		if !creationDefiniteError(safeCause) {
+			instance, err := workerInstance(ctx, a, job)
+			if err != nil {
+				failures = append(failures, err)
+				continue
+			}
 			var steps []platform.Row
 			if err := a.DB.WithContext(ctx).Table("task_steps").Where("task_id=? AND (status='failed' OR operation_id IS NOT NULL)", job.ID).Find(&steps).Error; err != nil {
 				failures = append(failures, err)
 				continue
 			}
 			for _, step := range steps {
-				if initializationStage(platform.Text(step["step_key"])) && platform.Text(step["status"]) == "failed" {
+				if _, proven := retainedInitializationExit(step); proven || provenLegacyInitializationFailure(step) {
 					definite = true
 					break
 				}
-				op := platform.Text(step["operation_id"])
-				if op == "" {
+				if failure := platform.RetainedTaskOperationFailure(step); failure != nil && platform.Text(step["status"]) != "succeeded" {
+					definite, safeCause = true, failure
+					break
+				}
+				if platform.Text(step["operation_id"]) == "" || platform.Text(step["status"]) == "succeeded" {
+					continue
+				}
+				op, err := creationOperationRef(step, instance)
+				if err != nil {
 					continue
 				}
 				probe, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -191,17 +313,26 @@ func pollFailedCreations(ctx context.Context, a *platform.App) error {
 				if err != nil {
 					continue
 				}
+				if failure := platform.NativeOperationFailure(v); failure != nil {
+					if err := a.RecordTaskOperationFailure(ctx, step, failure); err != nil {
+						failures = append(failures, err)
+						continue
+					}
+					definite, safeCause = true, failure
+					break
+				}
 				m, err := workerMetadata(v)
 				if err != nil {
 					continue
 				}
-				code := platform.Uint(m["status_code"])
-				if code >= 400 {
-					definite = true
-				}
-				if initializationStage(platform.Text(step["step_key"])) {
-					if exit, known := initializationExit(m); known && exit != 0 && code >= 200 {
+				if initializationStage(platform.Text(step["step_key"])) && m["status_code"] == json.Number("200") {
+					if exit, known := initializationExit(m); known && exit != 0 {
+						if err := a.RecordTaskInitializationExit(ctx, step, exit); err != nil {
+							failures = append(failures, err)
+							continue
+						}
 						definite = true
+						break
 					}
 				}
 			}
@@ -234,7 +365,7 @@ func pollFailedCreations(ctx context.Context, a *platform.App) error {
 			// reconciliation wrapper. The old unknown mutation slot is handed over only
 			// after all of its external operations have become quiescent.
 			var active int64
-			if err = db.Table("tasks").Where("instance_id=? AND (status IN ('queued','running','waiting') OR (is_instance_mutation=1 AND status='cancelled' AND error_code='task_force_stopped'))", r["id"]).Count(&active).Error; err != nil || active != 0 {
+			if err = db.Table("tasks").Where("instance_id=? AND (status IN ('queued','running','waiting') OR (is_instance_mutation=1 AND status='cancelled' AND error_code='task_force_stopped') OR (is_instance_mutation=1 AND status='unknown' AND task_type<>'instance.creation_cleanup'))", r["id"]).Count(&active).Error; err != nil || active != 0 {
 				return err
 			}
 			var cleanup []platform.Row
@@ -243,11 +374,16 @@ func pollFailedCreations(ctx context.Context, a *platform.App) error {
 			}
 			if len(cleanup) > 0 {
 				task := cleanup[0]
-				if platform.Text(task["status"]) == "succeeded" {
+				status := platform.Text(task["status"])
+				if (status != "failed" && status != "unknown") || creationCleanupRequiresAdmin(task) || platform.Stamp(task["next_attempt_at"]).After(a.Time()) {
 					return nil
 				}
-				// Same task identity and journal: unknown mutations are observed, not sent again.
-				return db.Table("tasks").Where("id=? AND status IN ('failed','unknown')", task["id"]).Updates(platform.Row{"status": "queued", "lease_owner": nil, "lease_until": nil, "revision": gorm.Expr("revision+1")}).Error
+				changes := platform.Row{"status": "queued", "finished_at": nil, "lease_owner": nil, "lease_until": nil, "revision": gorm.Expr("revision+1")}
+				if task["next_attempt_at"] == nil && platform.Text(task["error_code"]) == "lease_expired" {
+					changes["next_attempt_at"] = a.Time().Add(creationCleanupRetryDelay(platform.Uint(task["attempt_count"])))
+				}
+				// Requeue only the existing task: unresolved mutations retain their journal.
+				return db.Table("tasks").Where("id=?", task["id"]).Updates(changes).Error
 			}
 			_, err = platform.Enqueue(db, "instance.creation_cleanup", platform.Uint(r["user_id"]), platform.Uint(r["node_id"]), platform.Uint(r["id"]), true, platform.Row{"force": true})
 			return err
@@ -267,7 +403,7 @@ func creationQuiescent(ctx context.Context, a *platform.App, j platform.Job) err
 		return err
 	}
 	var steps []platform.Row
-	if err := a.DB.WithContext(ctx).Table("task_steps s").Select("s.*").Joins("JOIN tasks t ON t.id=s.task_id").Where("t.instance_id=? AND t.task_type<>'instance.creation_cleanup'", j.InstanceID).Find(&steps).Error; err != nil {
+	if err := a.DB.WithContext(ctx).Table("task_steps s").Select("s.*").Joins("JOIN tasks t ON t.id=s.task_id").Where("t.instance_id=? AND (t.task_type<>'instance.creation_cleanup' OR (t.id=? AND s.step_key='state.stop'))", j.InstanceID, j.ID).Find(&steps).Error; err != nil {
 		return err
 	}
 	for _, step := range steps {
@@ -277,45 +413,116 @@ func creationQuiescent(ctx context.Context, a *platform.App, j platform.Job) err
 		}
 		if op == "" {
 			if platform.Bool(object(step["result_redacted"])["native_dispatch_started"]) && status != "succeeded" {
-				return errors.New("original mutation has ambiguous dispatch; retain resources")
+				return unresolvedStuckSubmission()
 			}
 			if status == "succeeded" || (status == "cancelled" && platform.Text(step["error_code"]) != "task_force_stopped") || platform.Bool(object(step["result_redacted"])["native_dispatch_fenced"]) {
 				continue
 			}
-			return errors.New("original mutation has ambiguous dispatch; retain resources")
+			return unresolvedStuckSubmission()
 		}
-		// GPU configuration journals store an operation UUID, unlike native
-		// lifecycle journals. Resolve it in the frozen instance project.
-		if key == "gpu.configure" && !strings.HasPrefix(op, "/1.0/operations/") {
-			op = "/1.0/operations/" + url.PathEscape(op) + "?project=" + url.QueryEscape(platform.Text(instance["project_name"]))
+		op, err := creationOperationRef(step, instance)
+		if err != nil {
+			return err
 		}
 		v, err := a.Agent(ctx, j.NodeID, http.MethodGet, op, nil)
-		if err != nil {
-			if platform.Text(v["type"]) != "error" || platform.Uint(v["error_code"]) != 404 {
-				return err
-			}
-			// Successful journals and failed initialization journals (recorded only after
-			// validating an exec exit) survive operation retention expiry. A 404 without
-			// this terminal evidence cannot authorize reclamation; project enumeration
-			// and post-delete GPU evidence are still required below.
-			if status == "succeeded" || (initializationStage(key) && status == "failed") {
+		if nativeMissing(err) {
+			// A typed 404 alone is not evidence; project enumeration and
+			// post-delete GPU evidence are still required even with proof.
+			if _, proven := retainedInitializationExit(step); proven || status == "succeeded" || platform.RetainedTaskOperationFailure(step) != nil || provenLegacyInitializationFailure(step) {
 				continue
 			}
+			return cleanupMissingTerminalProof()
+		}
+		if err != nil {
 			return err
+		}
+		if failure := platform.NativeOperationFailure(v); failure != nil {
+			if err = a.RecordTaskOperationFailure(ctx, step, failure); err != nil {
+				return err
+			}
+			continue
 		}
 		m, err := workerMetadata(v)
 		if err != nil {
 			return err
 		}
-		if platform.Uint(m["status_code"]) < 200 {
-			return errors.New("original operation is not terminal")
+		if v["type"] == "error" || m["status_code"] != json.Number("200") {
+			return platform.EDetails(409, "cleanup_native_operation_unsettled", "尚未确认原 Incus 操作已结束，清理将继续等待。", platform.Row{"reason": "native_operation_not_terminal"})
+		}
+		if initializationStage(key) {
+			if exit, known := initializationExit(m); known && exit != 0 {
+				if err = a.RecordTaskInitializationExit(ctx, step, exit); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil
 }
 
+// The administrator's wrapper claims and requeues the original cleanup under
+// row locks; it never executes native work or reports the source as reconciled.
+func reconcileCreationCleanup(ctx context.Context, a *platform.App, j platform.Job, sourceID uint64, sourceRevision string) error {
+	return a.DB.WithContext(ctx).Transaction(func(db *gorm.DB) error {
+		if err := lockOwnerAccount(db, j.UserID); err != nil {
+			return err
+		}
+		instance, err := platform.Get(db, "instances", j.InstanceID, true)
+		if err != nil {
+			return err
+		}
+		task, err := platform.Get(db, "tasks", sourceID, true)
+		if err != nil {
+			return err
+		}
+		if platform.Text(task["task_type"]) != "instance.creation_cleanup" || platform.Text(task["status"]) != "unknown" || platform.Text(task["revision"]) != sourceRevision || platform.Uint(task["instance_id"]) != j.InstanceID || platform.Uint(task["user_id"]) != j.UserID || platform.Uint(task["node_id"]) != j.NodeID || platform.Uint(instance["user_id"]) != j.UserID || platform.Uint(instance["node_id"]) != j.NodeID || instance["creation_failed_at"] == nil || platform.Text(instance["desired_state"]) != "deleted" {
+			return conflict("invalid_recovery_source", "Failed-creation cleanup source changed or is no longer eligible")
+		}
+		if err = workerLease(a, db, j); err != nil {
+			return err
+		}
+		var active int64
+		if err = db.Table("tasks").Where("instance_id=? AND id<>? AND is_instance_mutation=1 AND status IN ('queued','running','waiting','unknown')", j.InstanceID, task["id"]).Count(&active).Error; err != nil {
+			return err
+		}
+		if active != 0 {
+			return conflict("instance_busy", "Another instance mutation still owns the cleanup target")
+		}
+		if err = db.Table("tasks").Where("id=?", task["id"]).Updates(platform.Row{"status": "queued", "next_attempt_at": nil, "lease_owner": nil, "lease_until": nil, "revision": gorm.Expr("revision+1")}).Error; err != nil {
+			return err
+		}
+		return db.Table("tasks").Where("id=?", j.ID).Updates(platform.Row{"phase": "cleanup.requeued", "result_redacted": jsonText(platform.Row{"source_task_id": platform.Text(task["id"]), "cleanup_requeued": true}), "revision": gorm.Expr("revision+1")}).Error
+	})
+}
+
+func creationCleanupSummary(db *gorm.DB, instance platform.Row, status, billingStatus string) (platform.Row, string, error) {
+	summary := platform.Row{"status": status, "billing_status": billingStatus, "instance_name": platform.Text(instance["logical_name"])}
+	if status == "completed" {
+		if billingStatus == "refunded" {
+			return summary, "inspect_failure", nil
+		}
+		return summary, "wait_cleanup", nil
+	}
+	var tasks []platform.Row
+	if err := db.Table("tasks").Select("id,status,error_code,result_redacted").Where("instance_id=? AND task_type='instance.creation_cleanup'", instance["id"]).Order("id DESC").Limit(1).Find(&tasks).Error; err != nil {
+		return nil, "", err
+	}
+	if len(tasks) != 0 {
+		task := tasks[0]
+		summary["task_id"] = platform.Text(task["id"])
+		if e := platform.StoredTaskError(task["result_redacted"], platform.Text(task["status"]), platform.Text(task["error_code"])); e != nil {
+			summary["error"] = e
+			if object(e["details"])["requires_admin_reconcile"] == true {
+				return summary, "administrator_reconcile", nil
+			}
+		}
+	}
+	return summary, "wait_cleanup", nil
+}
+
 func runCreationCleanup(ctx context.Context, a *platform.App, j platform.Job) (cause error) {
 	authorized := false
+	var attempt uint64
 	defer func() {
 		if recover() != nil {
 			cause = platform.Unknown(errors.New("creation cleanup interrupted"))
@@ -323,11 +530,18 @@ func runCreationCleanup(ctx context.Context, a *platform.App, j platform.Job) (c
 		if !authorized {
 			return
 		}
+		defer func() {
+			if cause != nil {
+				cause = creationCleanupPublicError(cause, attempt, a.Time())
+			}
+		}()
 		state := "completed"
 		if cause != nil {
 			state = "unknown"
 		}
-		err := a.DB.WithContext(context.WithoutCancel(ctx)).Transaction(func(db *gorm.DB) error {
+		finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		err := a.DB.WithContext(finish).Transaction(func(db *gorm.DB) error {
 			if err := lockWorkerAccount(db, a, j, j.UserID); err != nil {
 				return err
 			}
@@ -344,6 +558,11 @@ func runCreationCleanup(ctx context.Context, a *platform.App, j platform.Job) (c
 	if r["creation_failed_at"] == nil || platform.Text(r["desired_state"]) != "deleted" {
 		return errors.New("cleanup requires retired failed creation")
 	}
+	task, err := platform.Get(a.DB.WithContext(ctx), "tasks", j.ID, false)
+	if err != nil {
+		return err
+	}
+	attempt = platform.Uint(task["attempt_count"])
 	authorized = true
 	delivered, err := creationDelivered(a.DB.WithContext(ctx), r)
 	if err != nil {
@@ -375,14 +594,15 @@ func runCreationCleanup(ctx context.Context, a *platform.App, j platform.Job) (c
 	if !absent {
 		m, _, err := workerObserve(ctx, a, r)
 		if err != nil {
+			var public *platform.HTTPError
+			if !errors.As(err, &public) {
+				err = platform.EDetails(409, "cleanup_identity_unverified", "无法核实清理目标的归属或 UUID，资源仍保留。", platform.Row{"reason": "native_instance_identity_unverified", "action": "请管理员核对指定项目、实例名称、UUID 及平台归属标记后协调原清理任务；不要删除身份不明的实例。"})
+			}
 			return platform.Unknown(err)
 		}
 		cfg := object(m["expanded_config"])
 		if len(cfg) == 0 {
 			cfg = object(m["config"])
-		}
-		if platform.Text(cfg["user.101cloud.instance_id"]) != platform.Text(r["id"]) {
-			return platform.Unknown(errors.New("creation cleanup ownership marker mismatch"))
 		}
 		if platform.Text(r["incus_uuid"]) == "" {
 			if err = a.DB.WithContext(ctx).Transaction(func(db *gorm.DB) error {
@@ -401,7 +621,9 @@ func runCreationCleanup(ctx context.Context, a *platform.App, j platform.Job) (c
 				return err
 			}
 		}
-	} else {
+	} else if old, err := workerStep(ctx, a, j, "delete.native"); err != nil {
+		return err
+	} else if old == nil {
 		// Quiescence plus a complete project enumeration establishes absence. Record
 		// a delete intent before reusing the normal post-delete GPU reclamation path.
 		if err = a.Step(ctx, j, "delete.native", "", "succeeded"); err != nil {

@@ -3,7 +3,9 @@ import type { ErrorText } from '#/locales/errors';
 
 import { TypographyText } from 'ant-design-vue';
 
-defineProps<{ feedback: ErrorText | null; hideMessage?: boolean }>();
+import { formatBytes } from '#/utils/format';
+
+defineProps<{ adminTaskLinks?: boolean; feedback: ErrorText | null; hideMessage?: boolean }>();
 </script>
 
 <template>
@@ -11,6 +13,12 @@ defineProps<{ feedback: ErrorText | null; hideMessage?: boolean }>();
     <div v-if="!hideMessage" class="font-medium">{{ feedback.text }}</div>
     <ul v-if="feedback.details.length" class="mt-1 max-h-48 space-y-1 overflow-y-auto">
       <li v-for="line in feedback.details" :key="line">{{ line }}</li>
+    </ul>
+    <ul v-if="feedback.diskInstances?.length" class="mt-1 max-h-40 space-y-1 overflow-y-auto">
+      <li v-for="item in feedback.diskInstances" :key="item.instance_id">
+        {{ item.name || '实例' }} #{{ item.instance_id }} · {{ formatBytes(item.disk_bytes) }}
+        <RouterLink v-if="adminTaskLinks" class="ml-2 underline" :to="{ path: '/admin/tasks', query: { instance_id: item.instance_id } }">查看关联任务</RouterLink>
+      </li>
     </ul>
     <div v-if="feedback.requestId" class="text-muted-foreground mt-1 text-xs">
       请求 ID：

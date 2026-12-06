@@ -396,6 +396,9 @@ func reserveExisting(ctx context.Context, a *platform.App, db *gorm.DB, r platfo
 		{"disk_bytes", "磁盘", "bytes", platform.Uint(user["disk_bytes"]), d, platform.Uint(limits["max_disk_bytes"])},
 	} {
 		if check.want > check.max || check.used > check.max-check.want {
+			if check.resource == "disk_bytes" {
+				return diskAdmissionError(db, r, "quota_exceeded", "user_quota", check.label, check.used, check.want, check.max)
+			}
 			return admissionCapacityError("quota_exceeded", "user_quota", check.resource, check.label, check.unit, check.used, check.want, check.max, "请减少申请量、删除不再需要的实例，或联系管理员提高用户配额；已有实例也计入配额。")
 		}
 	}
@@ -422,6 +425,9 @@ func reserveExisting(ctx context.Context, a *platform.App, db *gorm.DB, r platfo
 		{"disk_bytes", "节点磁盘", "bytes", platform.Uint(node["disk_bytes"]), d, platform.Uint(n["allocatable_disk_bytes"])},
 	} {
 		if check.want > check.max || check.used > check.max-check.want {
+			if check.resource == "disk_bytes" {
+				return diskAdmissionError(db, r, "node_capacity_unavailable", "node_capacity", check.label, check.used, check.want, check.max)
+			}
 			return admissionCapacityError("node_capacity_unavailable", "node_capacity", check.resource, check.label, check.unit, check.used, check.want, check.max, "请减少申请量或选择其他节点；管理员可检查节点可分配容量与已有实例占用。")
 		}
 	}
@@ -435,6 +441,9 @@ func reserveExisting(ctx context.Context, a *platform.App, db *gorm.DB, r platfo
 			{"disk_bytes", "常驻磁盘预算", "bytes", platform.Uint(node["resident_disk"]), d, platform.Uint(n["resident_disk_budget_bytes"])},
 		} {
 			if c.want > c.max || c.used > c.max-c.want {
+				if c.resource == "disk_bytes" {
+					return diskAdmissionError(db, r, "resident_capacity_unavailable", "resident_capacity", c.label, c.used, c.want, c.max)
+				}
 				return admissionCapacityError("resident_capacity_unavailable", "resident_capacity", c.resource, c.label, c.unit, c.used, c.want, c.max, "请减少常驻资源申请、选择其他节点，或联系管理员调整常驻资源预算。")
 			}
 		}
@@ -442,12 +451,12 @@ func reserveExisting(ctx context.Context, a *platform.App, db *gorm.DB, r platfo
 	return nil
 }
 
-func admissionCapacityError(code, scope, resource, label, unit string, used, requested, limit uint64, action string) error {
+func admissionCapacityError(code, scope, resource, label, unit string, used, requested, limit uint64, action string) *platform.HTTPError {
 	available := uint64(0)
 	if used < limit {
 		available = limit - used
 	}
-	return platform.EDetails(409, code, label+"不足，本次申请将超过可分配上限。", platform.Row{
+	return &platform.HTTPError{Status: 409, Code: code, Message: label + "不足，本次申请将超过可分配上限。", Details: platform.Row{
 		"scope": scope, "resource": resource, "used": strconv.FormatUint(used, 10), "requested": strconv.FormatUint(requested, 10), "limit": strconv.FormatUint(limit, 10), "available": strconv.FormatUint(available, 10), "unit": unit, "action": action,
-	})
+	}}
 }

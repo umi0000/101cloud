@@ -105,7 +105,9 @@ func (a *App) Mutations() gin.HandlerFunc {
 		c.Writer = buffer
 		defer func() { c.Writer = original }()
 		rollback := errors.New("request rejected")
-		mutationCtx := context.WithValue(c.Request.Context(), initiatingUserKey{}, Current(c).ID)
+		actor := Current(c)
+		mutationCtx := context.WithValue(c.Request.Context(), initiatingUserKey{}, actor.ID)
+		mutationCtx = context.WithValue(mutationCtx, diskQuotaActorKey{}, actor)
 		e = a.DB.WithContext(mutationCtx).Transaction(func(tx *gorm.DB) error {
 			c.Set("transaction", tx)
 			defer c.Set("transaction", a.DB.WithContext(c.Request.Context()))

@@ -347,7 +347,7 @@ func Quote(ctx context.Context, db *gorm.DB, a *platform.App, s CreateElasticSpe
 	mem := rates["memory_gib_hourly_pt"].Mul(decimal.NewFromBigInt(new(big.Int).SetUint64(mustUnsigned(s.Resources.MemoryBytes)), 0)).Div(gib)
 	disk := rates["disk_gib_hourly_pt"].Mul(decimal.NewFromBigInt(new(big.Int).SetUint64(mustUnsigned(s.Resources.DiskBytes)), 0)).Div(gib)
 	gpu := decimal.Zero
-	reasons, e := quoteAvailability(ctx, db, a, s, v)
+	reasons, nodeDisk, e := quoteAvailability(ctx, db, a, s, v)
 	if e != nil {
 		return nil, e
 	}
@@ -373,13 +373,17 @@ func Quote(ctx context.Context, db *gorm.DB, a *platform.App, s CreateElasticSpe
 		}
 		gpu = rate.Mul(decimal.NewFromBigInt(new(big.Int).SetUint64(s.GPU.Count), 0))
 	}
-	return platform.Row{"price_details": platform.Row{"cpu_hourly_pt": cpu.StringFixed(6), "memory_hourly_pt": mem.StringFixed(6), "disk_hourly_pt": disk.StringFixed(6), "gpu_hourly_pt": gpu.StringFixed(6), "total_hourly_pt": cpu.Add(mem).Add(disk).Add(gpu).StringFixed(6)}, "plan_revision": platform.Text(v.Plan["revision"]), "policy_versions": v.PolicyVersions, "expires_at": a.Time().Add(5 * time.Minute).Format(time.RFC3339), "admissible": len(reasons) == 0, "blocking_reasons": reasons, "reservation": false}, nil
+	quote := platform.Row{"price_details": platform.Row{"cpu_hourly_pt": cpu.StringFixed(6), "memory_hourly_pt": mem.StringFixed(6), "disk_hourly_pt": disk.StringFixed(6), "gpu_hourly_pt": gpu.StringFixed(6), "total_hourly_pt": cpu.Add(mem).Add(disk).Add(gpu).StringFixed(6)}, "plan_revision": platform.Text(v.Plan["revision"]), "policy_versions": v.PolicyVersions, "expires_at": a.Time().Add(5 * time.Minute).Format(time.RFC3339), "admissible": len(reasons) == 0, "blocking_reasons": reasons, "reservation": false}
+	if nodeDisk != nil {
+		quote["node_disk_capacity"] = nodeDisk
+	}
+	return quote, nil
 }
-func quoteAvailability(ctx context.Context, db *gorm.DB, a *platform.App, s CreateElasticSpec, v *ValidatedSpec) ([]string, error) {
+func quoteAvailability(ctx context.Context, db *gorm.DB, a *platform.App, s CreateElasticSpec, v *ValidatedSpec) ([]string, platform.Row, error) {
 	reasons := []string{}
 	node, e := platform.Get(db, "nodes", platform.Uint(v.Network["node_id"]), false)
 	if e != nil {
-		return nil, e
+		return nil, nil, e
 	}
 	if platform.Text(node["administrative_state"]) != "active" || platform.Text(node["health"]) != "online" || node["connection_verified_at"] == nil {
 		reasons = append(reasons, "node_unavailable")
@@ -388,9 +392,10 @@ func quoteAvailability(ctx context.Context, db *gorm.DB, a *platform.App, s Crea
 		reasons = append(reasons, "inventory_stale")
 	}
 	var usage platform.Row
-	if e = db.Table("instances").Select("COALESCE(SUM(CASE WHEN desired_state='running' OR observed_state IN ('running','unknown','pending','error') OR provisioning_state IN ('pending','creating','initializing','deleting','unknown') THEN vcpus ELSE 0 END),0) AS vcpus, COALESCE(SUM(CASE WHEN desired_state='running' OR observed_state IN ('running','unknown','pending','error') OR provisioning_state IN ('pending','creating','initializing','deleting','unknown') THEN memory_bytes ELSE 0 END),0) AS memory_bytes, COALESCE(SUM(disk_bytes),0) AS disk_bytes").Where("node_id=? AND deleted_at IS NULL AND NOT (provisioning_state='failed' AND incus_uuid IS NULL AND COALESCE(JSON_EXTRACT(incus_config_snapshot,'$.creation_reservations_released') = true, 0))", node["id"]).Scan(&usage).Error; e != nil {
-		return nil, platform.WrapDB(e)
+	if e = platform.DiskQuotaReservations(db).Where("node_id=?", node["id"]).Select("COALESCE(SUM(CASE WHEN desired_state='running' OR observed_state IN ('running','unknown','pending','error') OR provisioning_state IN ('pending','creating','initializing','deleting','unknown') THEN vcpus ELSE 0 END),0) AS vcpus, COALESCE(SUM(CASE WHEN desired_state='running' OR observed_state IN ('running','unknown','pending','error') OR provisioning_state IN ('pending','creating','initializing','deleting','unknown') THEN memory_bytes ELSE 0 END),0) AS memory_bytes, COALESCE(SUM(disk_bytes),0) AS disk_bytes," + platform.FailedDiskQuotaSum).Scan(&usage).Error; e != nil {
+		return nil, nil, platform.WrapDB(e)
 	}
+	var disk platform.Row
 	for _, x := range []struct {
 		key, capacity string
 		want          uint64
@@ -398,11 +403,14 @@ func quoteAvailability(ctx context.Context, db *gorm.DB, a *platform.App, s Crea
 		used, capacity := platform.Uint(usage[x.key]), platform.Uint(node[x.capacity])
 		if used > capacity || x.want > capacity-used {
 			reasons = append(reasons, "insufficient_"+x.key)
+			if x.key == "disk_bytes" {
+				disk = quotedDiskQuota(usage, capacity, x.want)
+			}
 		}
 	}
 	var count int64
 	if e = db.Table("ip_addresses").Where("network_pool_id=? AND status='available'", v.Network["network_pool_id"]).Count(&count).Error; e != nil {
-		return nil, platform.WrapDB(e)
+		return nil, nil, platform.WrapDB(e)
 	}
 	if count == 0 {
 		reasons = append(reasons, "no_registered_address_available")
@@ -416,13 +424,13 @@ func quoteAvailability(ctx context.Context, db *gorm.DB, a *platform.App, s Crea
 		}
 		var available int64
 		if e = q.Count(&available).Error; e != nil {
-			return nil, platform.WrapDB(e)
+			return nil, nil, platform.WrapDB(e)
 		}
 		if uint64(available) < s.GPU.Count {
 			reasons = append(reasons, "insufficient_gpu_capacity")
 		}
 	}
-	return reasons, nil
+	return reasons, disk, nil
 }
 func ValidateInit(ctx context.Context, db *gorm.DB, templateID uint64, params map[string]any) error {
 	if params == nil {
@@ -554,9 +562,18 @@ func quoteUserEligibility(ctx context.Context, db *gorm.DB, a *platform.App, use
 		reasons = append(reasons, "quota_not_configured")
 	} else {
 		var used platform.Row
-		if e := db.Table("instances").Select("COUNT(*) AS instances,COALESCE(SUM(vcpus),0) AS vcpus,COALESCE(SUM(memory_bytes),0) AS memory_bytes,COALESCE(SUM(disk_bytes),0) AS disk_bytes").Where("user_id=? AND deleted_at IS NULL AND NOT (provisioning_state='failed' AND incus_uuid IS NULL AND COALESCE(JSON_EXTRACT(incus_config_snapshot,'$.creation_reservations_released') = true, 0))", userID).Scan(&used).Error; e != nil {
+		if e := platform.DiskQuotaReservations(db).Where("user_id=?", userID).Select("COUNT(*) AS instances,COALESCE(SUM(vcpus),0) AS vcpus,COALESCE(SUM(memory_bytes),0) AS memory_bytes,COALESCE(SUM(disk_bytes),0) AS disk_bytes," + platform.FailedDiskQuotaSum).Scan(&used).Error; e != nil {
 			return platform.WrapDB(e)
 		}
+		disk := quotedDiskQuota(used, platform.Uint(limits[0]["max_disk_bytes"]), mustUnsigned(s.Resources.DiskBytes))
+		if platform.Uint(used["failed_disk_bytes"]) > 0 {
+			instances, e := platform.DiskQuotaInstances(platform.DiskQuotaReservations(db).Where("user_id=?", userID))
+			if e != nil {
+				return platform.WrapDB(e)
+			}
+			disk["instances"] = instances
+		}
+		q["disk_quota"] = disk
 		var gpus int64
 		if e := db.Table("gpu_allocations").Where("user_id=? AND active_slot=1", userID).Count(&gpus).Error; e != nil {
 			return platform.WrapDB(e)
@@ -629,4 +646,10 @@ func quoteUserEligibility(ctx context.Context, db *gorm.DB, a *platform.App, use
 	q["blocking_reasons"] = reasons
 	q["admissible"] = len(reasons) == 0
 	return nil
+}
+
+func quotedDiskQuota(usage platform.Row, limit, requested uint64) platform.Row {
+	out := platform.DiskQuotaAmounts(platform.Uint(usage["disk_bytes"]), platform.Uint(usage["failed_disk_bytes"]), limit)
+	out["requested_bytes"] = strconv.FormatUint(requested, 10)
+	return out
 }

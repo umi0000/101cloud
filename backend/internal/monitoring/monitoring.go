@@ -2,6 +2,7 @@ package monitoring
 
 import (
 	"context"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -261,11 +262,22 @@ func collectNode(ctx context.Context, a *platform.App, node uint64) error {
 	if err != nil {
 		return err
 	}
+	b.Stale = b.Stale || status == http.StatusServiceUnavailable
+	return ingestMetricBatch(ctx, a, node, cp, b, boot, restarted, policies)
+}
+
+func ingestMetricBatch(ctx context.Context, a *platform.App, node uint64, cp metricCheckpoint, b metricBatch, boot []byte, restarted bool, policies resourceMetricPolicies) error {
 	days := policies.Node.RawDays
 	for _, policy := range policies.Instances {
 		days = max(days, policy.RawDays)
 	}
-	cutoff := a.Time().AddDate(0, 0, -int(days))
+	now := a.Time()
+	cutoff := now.AddDate(0, 0, -int(days))
+	// Allow short incomplete-observation runs without treating old history as a live stop.
+	stopMaxAge := min(5*time.Minute, max(2*time.Minute, 2*time.Duration(policies.Node.Interval)*time.Second))
+	// The cursor and instance rows are explicitly locked. Read task state at
+	// statement time rather than locking tasks in reverse worker lock order or
+	// using a snapshot taken before the instance was locked.
 	return a.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		seed := map[string]any{"node_id": node, "project_scope": "*", "agent_boot_id": boot, "last_sequence": 0, "last_ingested_at": a.Time()}
 		if e := tx.Table("node_metric_cursors").Clauses(clause.OnConflict{DoUpdates: clause.AssignmentColumns([]string{"node_id"})}).Create(seed).Error; e != nil {
@@ -301,6 +313,15 @@ func collectNode(ctx context.Context, a *platform.App, node uint64) error {
 			return nil
 		}
 		var earliest, last time.Time
+		previousSeq := locked.LastSequence
+		var previousAt time.Time
+		if locked.LastSampledAt != nil {
+			previousAt = *locked.LastSampledAt
+		}
+		if changed || restarted {
+			previousSeq = 0
+			previousAt = time.Time{}
+		}
 		lastSeq := uint64(0)
 		for _, f := range b.Samples {
 			if f.Schema != 1 || f.Boot != b.Boot || f.Sequence > b.Next || f.Sequence <= lastSeq || f.At.IsZero() || f.Start.After(f.End) || f.End.After(f.At) {
@@ -334,10 +355,18 @@ func collectNode(ctx context.Context, a *platform.App, node uint64) error {
 				}
 				continue
 			}
+			var stopAge time.Duration
+			if !b.Stale && previousSeq != 0 && f.Sequence-1 == previousSeq && at.After(previousAt) && platform.ObservationFresh(now, at, stopMaxAge) {
+				stopAge = stopMaxAge
+			}
+			previousSeq = f.Sequence
+			if at.After(previousAt) {
+				previousAt = at
+			}
 			if earliest.IsZero() || frameEarliest.Before(earliest) {
 				earliest = frameEarliest
 			}
-			if e := ingestFrame(tx, a, node, boot, f, at, start, end, &earliest); e != nil {
+			if e := ingestFrame(tx, a, node, boot, f, at, start, end, &earliest, stopAge); e != nil {
 				return e
 			}
 		}
@@ -367,10 +396,10 @@ func collectNode(ctx context.Context, a *platform.App, node uint64) error {
 			updates["last_sampled_at"] = last
 		}
 		return tx.Table("node_metric_cursors").Where("node_id=? AND project_scope='*'", node).Updates(updates).Error
-	})
+	}, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 }
 
-func ingestFrame(tx *gorm.DB, a *platform.App, node uint64, boot []byte, f metricFrame, at, start, end time.Time, earliest *time.Time) error {
+func ingestFrame(tx *gorm.DB, a *platform.App, node uint64, boot []byte, f metricFrame, at, start, end time.Time, earliest *time.Time, stopMaxAge time.Duration) error {
 	var inventory []platform.Row
 	if e := tx.Table("node_gpus").Select("id,uuid,model,memory_mib").Where("node_id=?", node).Find(&inventory).Error; e != nil {
 		return e
@@ -383,15 +412,15 @@ func ingestFrame(tx *gorm.DB, a *platform.App, node uint64, boot []byte, f metri
 		if _, e := bootBytes(i.UUID); e != nil {
 			continue
 		}
-		var owner platform.Row
-		e := tx.Table("instances").Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").Where("node_id=? AND incus_uuid=? AND project_name=? AND deleted_at IS NULL", node, i.UUID, i.Project).Take(&owner).Error
+		var owner metricInstanceOwner
+		e := tx.Table("instances").Clauses(clause.Locking{Strength: "UPDATE"}).Select("id,user_id,desired_state,observed_state,observed_at,provisioning_state,creation_failed_at").Where("node_id=? AND incus_uuid=? AND project_name=? AND deleted_at IS NULL", node, i.UUID, i.Project).Take(&owner).Error
 		if errors.Is(e, gorm.ErrRecordNotFound) {
 			continue
 		}
 		if e != nil {
 			return e
 		}
-		id := platform.Uint(owner["id"])
+		id := owner.ID
 		state := metricEnum(i.State, "unknown", "pending", "running", "stopped", "frozen", "starting", "stopping", "restarting", "error", "unknown")
 		row := map[string]any{"instance_id": id, "node_id": node, "agent_boot_id": boot, "sample_sequence": f.Sequence, "instance_uuid": i.UUID, "instance_state": state, "sampled_at": at, "window_start_at": start, "window_end_at": end, "window_seconds": decimal.NewFromInt(end.Sub(start).Microseconds()).Div(decimal.NewFromInt(1000000)).StringFixed(6), "gpu_state": metricEnum(i.GPUState, "unknown", "in_use", "idle_candidate", "unknown", "not_attached"), "collection_complete": f.Complete, "metrics_complete": i.Quality.Complete, "attribution_complete": i.Quality.AttributionComplete, "reference_scan_quality": metricReference(i.Quality), "quality_reasons": metricReasons(i.Quality), "memory_used_bytes": i.Memory.Used, "memory_limit_bytes": i.Memory.Limit, "memory_peak_bytes": i.Memory.Peak, "cpu_usage_total_ns": i.CPU.Usage}
 		if !i.Started.IsZero() && !i.Started.After(at) {
@@ -429,10 +458,8 @@ func ingestFrame(tx *gorm.DB, a *platform.App, node uint64, boot []byte, f metri
 		if e := tx.Table("instance_metric_samples").Select("id").Where("node_id=? AND agent_boot_id=? AND sample_sequence=? AND instance_id=?", node, boot, f.Sequence, id).Take(&sample).Error; e != nil {
 			return e
 		}
-		if f.Complete && !at.After(a.Time()) && (state == "running" || state == "stopped" || state == "frozen" || state == "error" || state == "pending") {
-			if e := tx.Table("instances").Where("id=? AND (observed_at IS NULL OR observed_at<?)", id, at).Updates(map[string]any{"observed_state": state, "observed_at": at}).Error; e != nil {
-				return e
-			}
+		if err := observeMetricInstance(tx, a, owner, node, boot, f, i.UUID, state, at, sample.ID, stopMaxAge); err != nil {
+			return err
 		}
 		seen := map[string]bool{}
 		for _, g := range i.GPUs {

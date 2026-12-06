@@ -230,6 +230,13 @@ func workerCloudInitDiagnostic(ctx context.Context, a *platform.App, j platform.
 	}
 	v, err = a.WaitOperation(probe, j.NodeID, operation)
 	if err != nil {
+		var failure *platform.NativeOperationError
+		if errors.As(err, &failure) {
+			step := platform.Row{"task_id": j.ID, "step_key": key, "attempt": j.LeaseGeneration, "node_id": j.NodeID, "operation_id": operation}
+			if journalErr := a.RecordTaskOperationFailure(probe, step, failure); journalErr != nil {
+				platform.LogError("retain initialization diagnostic result", journalErr)
+			}
+		}
 		return cloudInitDiagnosticError(stage, original, -1)
 	}
 	m, err := workerMetadata(v)

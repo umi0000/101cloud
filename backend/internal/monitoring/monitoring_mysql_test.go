@@ -56,7 +56,7 @@ func TestMySQLIngestFrameAcceptsAgentCPUPrecision(t *testing.T) {
 	}
 	frame := metricFrame{Schema: 1, Boot: bootString(boot), Sequence: 1, At: at, Start: start, End: at, Instances: []metricInstance{instance}}
 	earliest := start
-	if err = ingestFrame(tx, a, fixture.NodeID, boot, frame, at, start, at, &earliest); err != nil {
+	if err = ingestFrame(tx, a, fixture.NodeID, boot, frame, at, start, at, &earliest, 0); err != nil {
 		t.Fatal(err)
 	}
 	var saved platform.Row
@@ -86,7 +86,7 @@ func TestMySQLIngestFrameAcceptsAgentCPUPrecision(t *testing.T) {
 		t.Fatalf("non-allowlisted reason was stored: %s", platform.Text(saved["quality_reasons"]))
 	}
 	// Replay remains idempotent, even for a batch containing nanosecond windows.
-	if err = ingestFrame(tx, a, fixture.NodeID, boot, frame, at, start, at, &earliest); err != nil {
+	if err = ingestFrame(tx, a, fixture.NodeID, boot, frame, at, start, at, &earliest, 0); err != nil {
 		t.Fatal(err)
 	}
 	var count int64
@@ -97,7 +97,7 @@ func TestMySQLIngestFrameAcceptsAgentCPUPrecision(t *testing.T) {
 	// values from the preceding frame or turn missing data into zeroes.
 	frame.Sequence++
 	frame.Instances[0].CPU = metricCPU{CollectedAt: instance.CPU.CollectedAt.Add(time.Second)}
-	if err = ingestFrame(tx, a, fixture.NodeID, boot, frame, at, start, at, &earliest); err != nil {
+	if err = ingestFrame(tx, a, fixture.NodeID, boot, frame, at, start, at, &earliest, 0); err != nil {
 		t.Fatal(err)
 	}
 	var unavailable platform.Row

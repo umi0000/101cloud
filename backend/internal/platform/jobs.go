@@ -85,6 +85,20 @@ func Unknown(e error) error {
 	}
 	return &uncertain{e}
 }
+
+type scheduledTaskRetry struct {
+	error
+	at time.Time
+}
+
+func (e *scheduledTaskRetry) Unwrap() error { return e.error }
+
+// UnknownUntil records an unknown task outcome and its earliest safe retry.
+// A domain reconciler still decides whether to requeue that task.
+func UnknownUntil(err error, at time.Time) error {
+	return Unknown(&scheduledTaskRetry{err, at})
+}
+
 func (a *App) RegisterJob(t string, h JobHandler) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -180,7 +194,7 @@ func (a *App) claim(ctx context.Context, owner string, urgent bool) (Job, error)
 		}
 		next := Uint(r["lease_generation"]) + 1
 		now := a.Time()
-		if e := tx.Table("tasks").Where("id=? AND status='queued'", r["id"]).Updates(Row{"status": "running", "lease_owner": owner, "lease_until": now.Add(90 * time.Second), "lease_generation": next, "attempt_count": gorm.Expr("attempt_count+1"), "started_at": now, "finished_at": nil, "revision": gorm.Expr("revision+1")}).Error; e != nil {
+		if e := tx.Table("tasks").Where("id=? AND status='queued'", r["id"]).Updates(Row{"status": "running", "lease_owner": owner, "lease_until": now.Add(90 * time.Second), "lease_generation": next, "attempt_count": gorm.Expr("attempt_count+1"), "next_attempt_at": nil, "started_at": now, "finished_at": nil, "revision": gorm.Expr("revision+1")}).Error; e != nil {
 			return e
 		}
 		job = Job{ID: Uint(r["id"]), Type: Text(r["task_type"]), UserID: Uint(r["user_id"]), NodeID: Uint(r["node_id"]), InstanceID: Uint(r["instance_id"]), Parameters: json.RawMessage(Text(r["parameters_redacted"])), Phase: Text(r["phase"]), LeaseGeneration: next}
@@ -322,6 +336,13 @@ func (a *App) finishTask(ctx context.Context, j Job, owner, status string, finis
 		}
 		changes := Row{"status": status, "finished_at": finished, "error_code": code, "lease_owner": nil, "lease_until": nil, "revision": gorm.Expr("revision+1")}
 		if cause != nil {
+			var retry *scheduledTaskRetry
+			if errors.As(cause, &retry) {
+				changes["next_attempt_at"] = nil
+				if !retry.at.IsZero() {
+					changes["next_attempt_at"] = retry.at
+				}
+			}
 			b, err := json.Marshal(PublicError(cause, status == "unknown"))
 			if err != nil {
 				return err

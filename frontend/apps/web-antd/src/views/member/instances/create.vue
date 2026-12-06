@@ -16,6 +16,7 @@ import { Alert, Button, Card, Empty, Input, InputNumber, InputPassword, RadioBut
 
 import { listAll, memberApi } from '#/api/backend';
 import { ApiError, newIdempotencyKey } from '#/api/request';
+import DiskQuotaBreakdown from '#/components/disk-quota-breakdown.vue';
 import ErrorFeedback from '#/components/error-feedback.vue';
 import { usePolling } from '#/composables/api';
 import { describeError } from '#/locales/errors';
@@ -557,6 +558,8 @@ onBeforeUnmount(() => {
             <p v-if="matchedQuote" class="text-muted-foreground mb-0 text-xs">报价{{ quoteExpired ? '已过期' : `有效至 ${formatTime(matchedQuote.expires_at)}` }}；报价不预留资源，也不是创建承诺。</p>
             <Alert v-if="quoteExpired" message="报价已过期，请重新报价并再次确认，不能直接提交旧报价。" show-icon type="warning" />
             <Alert v-if="blockingReasons.length || (matchedQuote && !matchedQuote.admissible)" message="当前配置暂不能创建" show-icon type="warning"><template #description><ul class="mb-0 pl-4"><li v-for="reason in blockingReasons" :key="reason">{{ reason }}</li><li v-if="!blockingReasons.length">服务端暂不允许创建，请重新报价或联系管理员。</li></ul></template></Alert>
+            <DiskQuotaBreakdown v-if="matchedQuote?.disk_quota" :quota="matchedQuote.disk_quota" :blocked="matchedQuote.blocking_reasons.includes('quota_exceeded_disk_bytes')" />
+            <DiskQuotaBreakdown v-if="matchedQuote?.node_disk_capacity" :quota="matchedQuote.node_disk_capacity" title="节点磁盘容量" blocked />
             <div class="border-border border-t pt-4">
               <div class="mb-2 flex items-center justify-between gap-3"><span class="font-medium">如果只运行该实例预计可用时长</span><Button size="small" :loading="accountLoading" @click="refreshAccount">刷新额度</Button></div>
               <p class="mb-2 text-xl font-semibold">{{ runtime }}</p>

@@ -59,6 +59,8 @@ type Service struct {
 	networkCollector func(context.Context) NetworkInfo
 	ipProber         func(context.Context, IPProbeRequest) (IPProbeResult, error)
 	ipProbeSlots     chan struct{}
+	nvidiaProbeSlots chan struct{}
+	nvidiaProber     func(context.Context) string
 	metricsMu        sync.RWMutex
 	metrics          *metricsSampler
 	imageCatalog     *remoteImageCatalog
@@ -92,6 +94,8 @@ func New(socketPath string) (*Service, error) {
 		networkCollector: collectNetwork,
 		ipProber:         probeIPv4,
 		ipProbeSlots:     make(chan struct{}, maxConcurrentIPProbes),
+		nvidiaProbeSlots: make(chan struct{}, maxConcurrentNVIDIAProbes),
+		nvidiaProber:     probeNVIDIAReadiness,
 		imageCatalog:     newRemoteImageCatalog(),
 		locks:            make(map[instanceKey]*instanceLock),
 	}, nil
@@ -144,6 +148,12 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.health(w, r)
+		return
+	case "/agent/v1/nvidia/readiness":
+		if !requireMethod(w, r, http.MethodGet) {
+			return
+		}
+		s.nvidiaReadiness(w, r)
 		return
 	case "/agent/v1/resources":
 		if !requireMethod(w, r, http.MethodGet) {

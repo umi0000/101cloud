@@ -281,11 +281,22 @@ onMounted(() => list.load());
           <DescriptionsItem label="结束"><TimeText :value="detail.data.value.finished_at" /></DescriptionsItem>
         </Descriptions>
         <ErrorFeedback class="mt-3" :feedback="describeTaskError(detail.data.value, detail.requestId.value)" />
+        <p v-if="detail.data.value.type === 'instance.creation_cleanup' && typeof detail.data.value.error?.details?.retry_after === 'string'" class="text-muted-foreground mt-2 text-sm">
+          下次自动核对：<TimeText :value="detail.data.value.error.details.retry_after" />
+        </p>
+        <div v-if="detail.data.value.creation_cleanup?.task_id" class="mt-3 text-sm">
+          <Button type="link" class="p-0" @click="openTask(detail.data.value.creation_cleanup.task_id)">
+            打开清理任务 #{{ detail.data.value.creation_cleanup.task_id }}
+          </Button>
+          <ErrorFeedback v-if="detail.data.value.creation_cleanup.error" :feedback="describeError(detail.data.value.creation_cleanup.error)" />
+        </div>
         <div v-if="detail.data.value.status === 'failed'" class="text-muted-foreground mt-3 text-sm">
           任务已失败，不会自动重试。请先修正失败原因；是否需要重新提交应以资源实际状态为准。
         </div>
         <div v-if="detail.data.value.status === 'unknown'" class="mt-3 text-sm text-orange-500">
-          外部操作结果未确认。核对只重查实际状态，不会重放操作；后台不提供"手动标记成功"。
+          {{ detail.data.value.type === 'instance.creation_cleanup'
+            ? '资源暂未回收。核对不会重新创建或启动实例，也不会在缺少安全证据时释放资源。'
+            : '外部操作结果未确认。核对只重查实际状态，不会重放操作；后台不提供“手动标记成功”。' }}
         </div>
         <h4 class="mb-2 mt-4 font-medium">步骤</h4>
         <Table
@@ -327,7 +338,9 @@ onMounted(() => list.load());
     />
     <ConfirmAction
       v-model:open="reconcileOpen"
-      description="重新查询节点上的实际状态，并根据结果结束该任务。不会重新执行原操作。"
+      :description="detail.data.value?.type === 'instance.creation_cleanup'
+        ? '继续核对原清理任务。只有确认原操作已结束、实例身份及资源状态安全后，才继续回收；不会重新创建或启动实例。'
+        : '重新查询节点上的实际状态，并根据结果结束该任务。不会重新执行原操作。'"
       :on-confirm="reconcile"
       title="请求核对任务"
     />

@@ -6,6 +6,7 @@ import { computed, onMounted, ref, watch } from 'vue';
 import { Alert, Button, Form, FormItem, InputNumber, Skeleton } from 'ant-design-vue';
 
 import { usersApi } from '#/api/backend';
+import DiskQuotaBreakdown from '#/components/disk-quota-breakdown.vue';
 import { useAction, useResource } from '#/composables/api';
 import { bytesToGib, formatBytes, gibToBytes } from '#/utils/format';
 
@@ -126,6 +127,7 @@ onMounted(() => limits.reload().catch(() => undefined));
     </Alert>
     <Skeleton v-else-if="!limits.data.value" active />
     <Form v-else layout="vertical">
+      <DiskQuotaBreakdown v-if="limits.data.value.disk_quota" :quota="limits.data.value.disk_quota" admin-task-links class="mb-4" />
       <div class="grid grid-cols-2 gap-x-4">
         <FormItem v-for="c in countFields" :key="c.field" :help="c.help" :label="c.label">
           <InputNumber v-model:value="form[c.field]" class="w-full" :max="UINT32_MAX" :min="0" :step="1" />

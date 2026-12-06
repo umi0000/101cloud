@@ -41,7 +41,7 @@ const columns = [
   { key: 'actor', title: '操作者' },
   { key: 'event', title: '事件' },
   { key: 'resource', title: '资源' },
-  { dataIndex: 'result', title: '结果', width: 90 },
+  { key: 'result', title: '结果', width: 90 },
   { key: 'task', title: '任务', width: 90 },
   { dataIndex: 'request_id', title: 'request_id' },
 ];
@@ -69,7 +69,10 @@ onMounted(() => list.load());
       >
         <template #bodyCell="{ column, record }">
           <template v-if="column.key === 'time'"><TimeText :value="record.occurred_at" /></template>
-          <template v-else-if="column.key === 'actor'"><UserName :id="record.actor_user_id" link /></template>
+          <template v-else-if="column.key === 'actor'">
+            <span v-if="record.event_type === 'instance.unexpected_stop'" class="text-muted-foreground">未归因</span>
+            <UserName v-else :id="record.actor_user_id" link />
+          </template>
           <template v-else-if="column.key === 'event'">
             {{ AUDIT_EVENTS[record.event_type] ?? record.event_type }}
             <span class="text-muted-foreground ml-1 font-mono text-xs">{{ record.event_type }}</span>
@@ -82,6 +85,9 @@ onMounted(() => list.load());
               实例 #{{ record.resource_id }}
             </RouterLink>
             <span v-else class="font-mono text-xs">{{ record.resource_type }}{{ record.resource_id ? ` #${record.resource_id}` : '' }}</span>
+          </template>
+          <template v-else-if="column.key === 'result'">
+            {{ record.event_type === 'instance.unexpected_stop' ? '已记录' : record.result }}
           </template>
           <template v-else-if="column.key === 'task'">
             <RouterLink v-if="record.task_id" :to="{ path: '/admin/tasks' }">#{{ record.task_id }}</RouterLink>

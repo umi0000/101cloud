@@ -8,6 +8,7 @@ import type {
   PolicyVersions,
   User,
 } from '#/api/types';
+import type { ErrorText } from '#/locales/errors';
 
 import {
   computed,
@@ -40,6 +41,7 @@ import {
 import { instancesApi, listAll, nodesApi, usersApi } from '#/api/backend';
 import { ApiError, newIdempotencyKey } from '#/api/request';
 import CursorPager from '#/components/cursor-pager.vue';
+import ErrorFeedback from '#/components/error-feedback.vue';
 import StatusTag from '#/components/status-tag.vue';
 import TimeText from '#/components/time-text.vue';
 import UserName from '#/components/user-name.vue';
@@ -55,6 +57,7 @@ import {
   instanceState,
   instanceTaskState,
 } from '#/locales/enums';
+import { creationErrorFeedback } from '#/locales/errors';
 import { useAuthStore } from '#/store';
 import { useUserCache } from '#/store/user-cache';
 import { formatBytes } from '#/utils/format';
@@ -181,6 +184,7 @@ const config = shallowRef<CustomConfig | null>(null);
 const policyVersions = ref<PolicyVersions>({});
 const login = shallowRef<CreateLogin | null>(null);
 const createPending = ref(false);
+const createError = shallowRef<ErrorText | null>(null);
 const createUncertain = ref(false);
 const createLocked = computed(
   () => createPending.value || createUncertain.value,
@@ -200,6 +204,7 @@ function clearCreate() {
   intent = null;
   login.value = null;
   createPending.value = false;
+  createError.value = null;
   createUncertain.value = false;
   draft.value = { name: '', owner_user_id: undefined };
   config.value = null;
@@ -266,6 +271,7 @@ async function submitCreate() {
   const session = createSession;
   const retrying = createUncertain.value;
   createPending.value = true;
+  createError.value = null;
   try {
     const result = await instancesApi.createCustom(current.body, {
       key: current.key,
@@ -282,17 +288,15 @@ async function submitCreate() {
       retrying,
     );
     if (!createUncertain.value) intent = null;
-    // Never display server-provided text/details from a credential-bearing request.
-    errorToast(
-      error instanceof ApiError
-        ? new ApiError(
-            error.status,
-            { code: error.code, details: null, message: '' },
-            error.requestId,
-            error.retryAfter,
-          )
-        : new ApiError(0, undefined, '', null),
-    );
+    const feedback = error instanceof ApiError ? creationErrorFeedback(error, true) : null;
+    if (feedback && error instanceof ApiError && error.status === 409 && feedback.details.length) {
+      createError.value = feedback;
+    } else {
+      // Do not display arbitrary server text from a credential-bearing request.
+      errorToast(error instanceof ApiError
+        ? new ApiError(error.status, { code: error.code, details: null, message: '' }, error.requestId, error.retryAfter)
+        : new ApiError(0, undefined, '', null));
+    }
   } finally {
     if (session === createSession) createPending.value = false;
   }
@@ -455,6 +459,9 @@ onMounted(() => {
         message="下发结果待确认"
         description="表单已锁定。重试只会发送原始配置和同一幂等键，不会新增创建意图。关闭将清除本地凭据；重新下发前请先在实例和任务列表核对，避免重复创建。"
       />
+      <Alert v-if="createError" class="mb-4" message="下发请求未完成" show-icon type="error">
+        <template #description><ErrorFeedback :feedback="createError" admin-task-links /></template>
+      </Alert>
       <Form :disabled="createLocked" layout="vertical">
         <div class="grid grid-cols-1 gap-x-3 sm:grid-cols-2">
           <FormItem label="所有者" html-for="custom-owner" required>

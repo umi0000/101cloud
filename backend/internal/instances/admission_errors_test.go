@@ -84,6 +84,9 @@ func admissionMySQLFixture(t *testing.T) (*gorm.DB, *platform.App) {
 func TestMySQLAdmissionDimensionsAndReleasedReservations(t *testing.T) {
 	db, a := admissionMySQLFixture(t)
 	var err error
+	if err = db.Exec("ALTER TABLE instances ADD creation_failed_at DATETIME(6) NULL").Error; err != nil {
+		t.Fatal(err)
+	}
 	request := platform.Row{"user_id": uint64(1), "node_id": uint64(1), "product_type": "custom", "vcpus": uint64(2), "memory_bytes": uint64(2), "disk_bytes": uint64(2)}
 	for _, tc := range []struct{ table, column, scope, resource, used, want, limit string }{
 		{"user_limits", "max_instances", "user_quota", "instances", "1", "1", "1"},
@@ -124,6 +127,9 @@ func TestMySQLAdmissionDimensionsAndReleasedReservations(t *testing.T) {
 				if api.Details.(platform.Row)[key] != want {
 					t.Fatalf("%s: got %v, want %s (%v)", key, api.Details.(platform.Row)[key], want, err)
 				}
+			}
+			if tc.resource == "disk_bytes" && (details["active_bytes"] != "0" || details["failed_awaiting_reclaim_bytes"] != "4" || details["instances"] != nil) {
+				t.Fatalf("incorrect background disk diagnostics: %v", details)
 			}
 			var count int64
 			if err := db.Table("instances").Where("revision=1 AND deleted_at IS NULL").Count(&count).Error; err != nil || count != 2 {

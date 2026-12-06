@@ -62,7 +62,7 @@ func forceStopPlatformDB(t *testing.T) (*App, Job) {
 	}
 	t.Cleanup(func() { pool.Close() })
 	for table, definition := range map[string]string{
-		"tasks":      "id BIGINT AUTO_INCREMENT PRIMARY KEY,task_type VARCHAR(64),user_id BIGINT,node_id BIGINT,instance_id BIGINT,status VARCHAR(24),phase VARCHAR(128),parameters_redacted JSON,result_redacted JSON,error_code VARCHAR(64),started_at DATETIME(6),finished_at DATETIME(6),lease_owner VARCHAR(128),lease_generation BIGINT DEFAULT 0,lease_until DATETIME(6),revision BIGINT DEFAULT 1,idempotency_scope VARCHAR(64),idempotency_key VARCHAR(128),is_instance_mutation BOOL,priority INT",
+		"tasks":      "id BIGINT AUTO_INCREMENT PRIMARY KEY,task_type VARCHAR(64),user_id BIGINT,node_id BIGINT,instance_id BIGINT,status VARCHAR(24),phase VARCHAR(128),parameters_redacted JSON,result_redacted JSON,error_code VARCHAR(64),started_at DATETIME(6),created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),finished_at DATETIME(6),lease_owner VARCHAR(128),lease_generation BIGINT DEFAULT 0,lease_until DATETIME(6),attempt_count BIGINT NOT NULL DEFAULT 0,next_attempt_at DATETIME(6),revision BIGINT DEFAULT 1,idempotency_scope VARCHAR(64),idempotency_key VARCHAR(128),is_instance_mutation BOOL,priority INT",
 		"task_steps": "id BIGINT AUTO_INCREMENT PRIMARY KEY,task_id BIGINT,step_key VARCHAR(128),attempt BIGINT,status VARCHAR(24),error_code VARCHAR(64),operation_id VARCHAR(255),node_id BIGINT,project_name VARCHAR(64),parameters_redacted JSON,result_redacted JSON,started_at DATETIME(6),finished_at DATETIME(6),UNIQUE(task_id,step_key,attempt)",
 		"nodes":      "id BIGINT PRIMARY KEY,agent_endpoint VARCHAR(255),token_ciphertext BLOB,server_cert_sha256 BLOB,default_project_name VARCHAR(64)",
 		"audit_logs": "id BIGINT AUTO_INCREMENT PRIMARY KEY,event_type VARCHAR(64),resource_type VARCHAR(64),resource_id BIGINT,actor_user_id BIGINT,task_id BIGINT,result VARCHAR(24),result_redacted JSON,occurred_at DATETIME(6)",
@@ -271,5 +271,78 @@ func TestMySQLTaskInitiatorAndAfterCommitHooks(t *testing.T) {
 				t.Fatalf("rejected mutation persisted: %v", err)
 			}
 		}
+	}
+}
+
+func TestMySQLNativeOperationFailureEvidence(t *testing.T) {
+	a, job := forceStopPlatformDB(t)
+	const op = "/1.0/operations/example?project=default"
+	if err := a.Step(t.Context(), job, "create.native", op, "waiting"); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"type":"sync","metadata":{"status_code":400,"err":"private diagnostic"}}`
+	status := http.StatusOK
+	forceStopCacheTransport(a, func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})
+	_, err := a.WaitOperation(t.Context(), job.NodeID, op)
+	var failed *NativeOperationError
+	if !errors.As(err, &failed) {
+		t.Fatalf("verified Incus failure was not distinguished: %v", err)
+	}
+	timeout, cancel := context.WithCancel(t.Context())
+	forceStopCacheTransport(a, func(r *http.Request) (*http.Response, error) {
+		cancel()
+		return nil, context.DeadlineExceeded
+	})
+	if _, err = a.WaitOperation(timeout, job.NodeID, op); errors.As(err, &failed) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted wait became terminal evidence: %v", err)
+	}
+	forceStopCacheTransport(a, func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})
+	forceStopRevoke(t, a, job)
+	step := Row{"task_id": job.ID, "step_key": "create.native", "attempt": 1, "node_id": job.NodeID, "operation_id": op}
+	if err := a.RecordTaskOperationFailure(t.Context(), step, failed); err != nil {
+		t.Fatal(err)
+	}
+	status, body = http.StatusNotFound, `{"type":"error","error_code":404}`
+	_, err = a.WaitOperation(t.Context(), job.NodeID, op)
+	var public *HTTPError
+	if errors.As(err, &failed) || !errors.As(err, &public) || public.Code != "native_not_found" {
+		t.Fatalf("operation expiry was not a typed missing observation: %v", err)
+	}
+	var saved Row
+	if err := a.DB.Table("task_steps").Where("task_id=? AND step_key='create.native'", job.ID).Take(&saved).Error; err != nil {
+		t.Fatal(err)
+	}
+	if retained := RetainedTaskOperationFailure(saved); retained == nil || retained.status != 400 || Text(saved["status"]) != "waiting" || strings.Contains(Text(saved["result_redacted"]), "private diagnostic") {
+		t.Fatalf("late failure evidence restored authority, was lost on expiry, or leaked diagnostics: %+v", saved)
+	}
+}
+
+func TestMySQLScheduledUnknownTaskHonorsRetryDeadline(t *testing.T) {
+	a, job := forceStopPlatformDB(t)
+	at := a.Time().Add(time.Hour)
+	a.RegisterJob(job.Type, func(context.Context, *App, Job) error {
+		return UnknownUntil(context.DeadlineExceeded, at)
+	})
+	a.execute(t.Context(), job, "worker")
+	stored, err := Get(a.DB, "tasks", job.ID, false)
+	if err != nil || Text(stored["status"]) != "unknown" || !Stamp(stored["next_attempt_at"]).Equal(at) {
+		t.Fatalf("uncertain result and retry deadline did not persist together: %+v %v", stored, err)
+	}
+	if err := a.DB.Table("tasks").Where("id=?", job.ID).Update("status", "queued").Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.claim(t.Context(), "worker", false); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("claimed a delayed task: %v", err)
+	}
+	if err := a.DB.Table("tasks").Where("id=?", job.ID).Update("next_attempt_at", a.Time().Add(-time.Second)).Error; err != nil {
+		t.Fatal(err)
+	}
+	retry, err := a.claim(t.Context(), "worker", false)
+	if err != nil || retry.ID != job.ID || retry.LeaseGeneration != job.LeaseGeneration+1 {
+		t.Fatalf("retry did not claim the same task with a new lease: %+v %v", retry, err)
 	}
 }

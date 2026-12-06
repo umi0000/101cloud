@@ -271,6 +271,7 @@ async function submit() {
           >
           <ErrorFeedback
             v-if="record.feedback"
+            admin-task-links
             class="mt-1"
             :feedback="record.feedback"
           />

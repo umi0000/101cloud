@@ -41,6 +41,8 @@ export const CreationCleanupSchema = z.object({
   status: z.enum(['pending', 'cleaning', 'unknown', 'completed']),
   billing_status: z.enum(['pending', 'refunded']),
   instance_name: z.string(),
+  task_id: z.string().regex(/^[1-9][0-9]*$/).optional(),
+  error: PublicErrorSchema.optional(),
 });
 
 

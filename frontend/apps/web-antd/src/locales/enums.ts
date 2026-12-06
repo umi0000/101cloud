@@ -171,6 +171,7 @@ export const TASK_TYPES: Record<string, string> = {
   credit_enforcement_reconcile: '额度事件核对',
   'image.prepare': '准备节点镜像',
   'instance.create': '创建实例',
+  'instance.creation_cleanup': '回收失败实例',
   'instance.delete': '删除实例',
   'instance.gpu': 'GPU 操作',
   'instance.import': '纳管实例',
@@ -207,6 +208,7 @@ export const AUDIT_EVENTS: Record<string, string> = {
   'credit.enforcement.extend': '延长停机期限',
   'credit.policy_changed': '切换额度政策',
   'instance.gpu_policy.updated': '修改 GPU 策略',
+  'instance.unexpected_stop': '检测到实例非预期停止',
 };
 
 export const QUALITY_REASONS: Record<string, string> = {

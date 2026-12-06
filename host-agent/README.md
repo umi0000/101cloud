@@ -6,6 +6,10 @@ Go 节点服务。业务后端只连接 Agent，Agent 通过本机 Unix socket �
 
 初始化、后端接入和各类 API 的完整示例见 [Agent 使用指南](docs/AGENT使用指南.md)。
 
+## NVIDIA runtime 就绪检查
+
+受节点 Token 保护的 `GET /agent/v1/nvidia/readiness` 返回 `{"status":"ready"}`，或 `driver_library_mismatch`、`timeout`、`unavailable`。这是有时限的宿主机只读探测，不是 GPU 容量或负载指标；不改变驱动、模块、运行容器或自动升级设置。启用这项前置检查时，先更新相关节点的 Agent，再更新面板后端。
+
 ## Incus 管理 API 故障排查
 
 健康检查、资源接口与后台指标采集共享本地 Incus 只读观测门控：最多两个在途观测，不排队；Incus 调用失败后冷却 5 秒，已有请求结束后只放行一次恢复探测。资源接口真正的 Incus 读取失败返回 502，冷却或并发拒绝返回 503；不以旧观测冒充成功。日志记录固定阶段及分类，不记录原始错误、令牌或查询参数。此门控不重试或修改正在运行的实例操作。

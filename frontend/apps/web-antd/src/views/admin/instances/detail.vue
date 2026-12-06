@@ -49,7 +49,7 @@ import {
   useResource,
 } from '#/composables/api';
 import { enumLabel, instanceState, instanceTaskState } from '#/locales/enums';
-import { describeTaskError } from '#/locales/errors';
+import { describeError, describeTaskError } from '#/locales/errors';
 import { useTaskStore } from '#/store/tasks';
 import { formatAge, formatBytes, secondsSince } from '#/utils/format';
 
@@ -262,9 +262,11 @@ const powerActions = {
   stop: useAction(),
 };
 const powerOpen = ref(false);
+const powerError = shallowRef<ReturnType<typeof describeError> | null>(null);
 const powerKind = ref<PowerKind>('start');
 const powerMode = ref<PowerMode>('graceful');
 function openPower(kind: PowerKind) {
+  powerError.value = null;
   powerKind.value = kind;
   powerMode.value = 'graceful';
   powerActions[kind].resetKey();
@@ -273,6 +275,7 @@ function openPower(kind: PowerKind) {
 watch(powerMode, () => powerActions[powerKind.value].resetKey());
 async function submitPower() {
   const kind = powerKind.value;
+  powerError.value = null;
   const body =
     kind === 'start'
       ? {}
@@ -283,6 +286,7 @@ async function submitPower() {
     (key) => instancesApi.power(id, kind, body, { ifMatch: ifMatch(), key }),
     {
       onConflict: conflict,
+      onError: (error) => { powerError.value = describeError(error); },
       success: `已提交${POWER_NAMES[kind]}`,
     },
   );
@@ -676,6 +680,7 @@ function resourcesText(x: Instance) {
         "
         :title="`${POWER_NAMES[powerKind]}实例`"
       >
+        <ErrorFeedback v-if="powerError" :feedback="powerError" admin-task-links class="mb-3" />
         <div v-if="powerKind !== 'start'" class="mb-3">
           <RadioGroup v-model:value="powerMode" button-style="solid">
             <RadioButton value="graceful"
@@ -693,6 +698,7 @@ function resourcesText(x: Instance) {
         :api="instancesApi"
         :etag="inst.etag.value"
         :instance="i"
+        admin-task-links
         @done="conflict"
       />
 

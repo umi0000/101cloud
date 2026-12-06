@@ -255,11 +255,11 @@ func requestAgent(ctx context.Context, client *http.Client, origin, method, path
 	var out map[string]any
 	d := json.NewDecoder(bytes.NewReader(b))
 	d.UseNumber()
-	if d.Decode(&out) != nil {
+	if d.Decode(&out) != nil || len(bytes.TrimSpace(b[d.InputOffset():])) != 0 {
 		return nil, "", E(503, "node_unavailable", "节点返回了无法识别的响应，请联系管理员检查节点状态。")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if resp.StatusCode == http.StatusNotFound && Text(out["type"]) == "error" && Uint(out["error_code"]) == http.StatusNotFound {
+		if resp.StatusCode == http.StatusNotFound && out["type"] == "error" && out["error_code"] == json.Number("404") {
 			return out, resp.Header.Get("ETag"), E(404, "native_not_found", "Native resource is absent")
 		}
 		code := "node_unavailable"
@@ -277,27 +277,39 @@ func (a *App) WaitOperation(ctx context.Context, nodeID uint64, operation string
 		return nil, errors.New("missing operation reference")
 	}
 	u, e := url.Parse(operation)
-	if e != nil || u.IsAbs() || !strings.HasPrefix(u.Path, "/1.0/operations/") || strings.Contains(strings.TrimPrefix(u.Path, "/1.0/operations/"), "/") {
+	if e != nil || u.IsAbs() || u.Host != "" || u.Fragment != "" || !strings.HasPrefix(u.Path, "/1.0/operations/") {
 		return nil, errors.New("invalid operation reference")
 	}
-	q := u.Query()
+	if id := strings.TrimPrefix(u.Path, "/1.0/operations/"); id == "" || id == "." || id == ".." || strings.Contains(id, "/") {
+		return nil, errors.New("invalid operation reference")
+	}
+	q, e := url.ParseQuery(u.RawQuery)
+	if e != nil {
+		return nil, errors.New("invalid operation query")
+	}
 	q.Set("timeout", "30")
-	path := u.Path + "/wait?" + q.Encode()
+	path := u.EscapedPath() + "/wait?" + q.Encode()
 	for {
 		result, e := a.Agent(ctx, nodeID, http.MethodGet, path, nil)
 		if e != nil {
+			if ctx.Err() != nil {
+				return nil, Unknown(ctx.Err())
+			}
 			return nil, Unknown(e)
 		}
-		m, ok := result["metadata"].(map[string]any)
-		if !ok {
+		if failure := NativeOperationFailure(result); failure != nil {
+			return result, failure
+		}
+		m, _ := result["metadata"].(map[string]any)
+		status, ok := m["status_code"].(json.Number)
+		if result["type"] == "error" || !ok {
 			return nil, Unknown(errors.New("missing operation state"))
 		}
-		status := Uint(m["status_code"])
-		if status >= 200 {
-			if status == 200 {
-				return result, nil
-			}
-			return result, E(409, "operation_failed", "节点执行操作失败，请联系管理员检查节点任务及实例状态后再决定下一步。")
+		if status == "200" {
+			return result, nil
+		}
+		if code := Uint(status); code < 100 || code >= 200 {
+			return nil, Unknown(errors.New("unrecognized operation state"))
 		}
 		select {
 		case <-ctx.Done():

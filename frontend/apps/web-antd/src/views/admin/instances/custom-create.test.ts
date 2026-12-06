@@ -1,6 +1,6 @@
-import type { App, Slots } from 'vue';
+import type { App, PropType, Slots } from 'vue';
 
-import { createApp, h, nextTick, reactive, ref, shallowRef } from 'vue';
+import { createApp, defineComponent, h, nextTick, reactive, ref, shallowRef } from 'vue';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -48,10 +48,10 @@ vi.mock('ant-design-vue', () => {
     }),
   });
   return {
-    ...Object.fromEntries(['Card', 'Col', 'Row', 'Space', 'Table', 'Tag', 'CheckboxGroup', 'Switch', 'RadioButton'].map((key) => [key, container])),
+    ...Object.fromEntries(['Card', 'Col', 'Row', 'Space', 'Table', 'Tag', 'CheckboxGroup', 'Switch', 'RadioButton', 'TypographyText'].map((key) => [key, container])),
     Button: 'button', Input: input('input'), InputPassword: input('input', 'password'), Textarea: input('textarea'), InputNumber: input('input', 'number'),
     message: { success: vi.fn() },
-    Alert: { props: ['message', 'description'], setup: (props: Record<string, any>) => () => h('aside', [props.message, props.description]) },
+    Alert: { props: ['message', 'description'], setup: (props: Record<string, any>, { slots }: { slots: Slots }) => () => h('aside', [props.message, props.description, slots.description?.()]) },
     Drawer: { props: ['open'], setup: (props: Record<string, any>, { slots }: { slots: Slots }) => () => props.open ? h('section', { role: 'dialog' }, [slots.default?.(), slots.footer?.()]) : null },
     Form: { props: ['disabled'], setup: (props: Record<string, any>, { slots }: { slots: Slots }) => () => h('fieldset', { disabled: props.disabled }, slots.default?.()) },
     FormItem: { props: ['label', 'help'], setup: (props: Record<string, any>, { slots }: { slots: Slots }) => () => h('label', { 'data-label': props.label }, [props.label, slots.default?.(), props.help]) },
@@ -105,7 +105,14 @@ async function mount() {
   root = document.createElement('div');
   document.body.append(root);
   app = createApp(Index);
-  app.component('RouterLink', { setup: (_: unknown, { slots }: { slots: Slots }) => () => h('a', slots.default?.()) });
+  app.component('RouterLink', defineComponent({
+    props: {
+      to: { type: [String, Object] as PropType<string | { path: string; query: Record<string, string> }>, required: true },
+    },
+    setup: (props, { slots }) => () => h('a', {
+      href: typeof props.to === 'string' ? props.to : `${props.to.path}?${new URLSearchParams(props.to.query)}`,
+    }, slots.default?.()),
+  }));
   app.mount(root);
   await flush();
   await click('直接下发自定义实例');
@@ -216,6 +223,21 @@ describe('administrator custom instance login', () => {
     await field('#custom-name', 'corrected'); await click('下发');
     expect(runtime.create.mock.calls[1]![0].name).toBe('corrected');
     expect(runtime.create.mock.calls[1]![1].key).not.toBe(runtime.create.mock.calls[0]![1].key);
+  });
+
+  it('links failed disk reservations to filtered admin tasks without echoing credentials', async () => {
+    runtime.create.mockRejectedValueOnce(new ApiError(409, {
+      code: 'quota_exceeded', message: password,
+      details: {
+        scope: 'user_quota', resource: 'disk_bytes', unit: 'bytes',
+        used: '100', requested: '20', limit: '100', available: '0', active_bytes: '0', failed_awaiting_reclaim_bytes: '100',
+        action: password, instances: [{ instance_id: '87', name: password, disk_bytes: '100' }],
+      },
+    }, 'request-id', null));
+    await mount(); await configure(); await setPassword(); await click('下发');
+    expect(root.textContent).toContain('失败待回收 100 B');
+    expect(root.querySelector('a[href="/admin/tasks?instance_id=87"]')?.textContent).toContain('查看关联任务');
+    expect(root.textContent).not.toContain(password);
   });
 
   it('disables pending edits and ignores accepted responses from a previous authentication identity', async () => {

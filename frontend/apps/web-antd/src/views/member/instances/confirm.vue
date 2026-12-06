@@ -7,6 +7,7 @@ import { useAccessStore } from '@vben/stores';
 
 import { Alert, Button, Card, Empty, Tag } from 'ant-design-vue';
 
+import DiskQuotaBreakdown from '#/components/disk-quota-breakdown.vue';
 import ErrorFeedback from '#/components/error-feedback.vue';
 import OsIcon from '#/components/os-icon.vue';
 import { usePolling } from '#/composables/api';
@@ -204,6 +205,8 @@ onBeforeUnmount(() => {
               <Alert v-if="blockingReasons.length || (quote && !quote.admissible)" message="当前配置暂不能创建" show-icon type="warning">
                 <template #description><ul class="mb-0 pl-4"><li v-for="reason in blockingReasons" :key="reason">{{ reason }}</li><li v-if="!blockingReasons.length">服务端暂不允许创建，请更新报价或联系管理员。</li></ul></template>
               </Alert>
+              <DiskQuotaBreakdown v-if="quote?.disk_quota" :quota="quote.disk_quota" :blocked="quote.blocking_reasons.includes('quota_exceeded_disk_bytes')" />
+              <DiskQuotaBreakdown v-if="quote?.node_disk_capacity" :quota="quote.node_disk_capacity" title="节点磁盘容量" blocked />
               <dl class="m-0 space-y-3">
                 <div class="price-row"><dt class="text-muted-foreground">当前可用额度</dt><dd>{{ formatPt(store.account?.available_pt) }} Pt</dd></div>
                 <div class="price-row"><dt class="text-muted-foreground">首窗口预留</dt><dd>{{ formatPt(quote?.initial_window_pt) }} Pt</dd></div>

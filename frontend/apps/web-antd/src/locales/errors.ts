@@ -66,6 +66,9 @@ const MESSAGES: Record<string, string> = {
   node_unavailable: '节点不可用（未启用、离线或库存过期），请先探测库存',
   not_found: '资源不存在或无权访问',
   not_ready: '服务暂不可用',
+  nvidia_driver_library_mismatch: '节点 NVIDIA 驱动的内核模块与用户态库版本不一致，请联系管理员修复。',
+  nvidia_readiness_timeout: '检查节点 NVIDIA 驱动状态超时，请联系管理员确认驱动可用。',
+  nvidia_readiness_unavailable: '无法确认节点 NVIDIA 驱动可用，请联系管理员检查驱动和节点代理。',
   observation_incomplete: '缺少完整的观测数据，请稍后重试',
   observation_superseded: '观测已被更新的结果取代，请重试',
   owner_inactive: '实例所有者账号已停用',
@@ -146,6 +149,57 @@ function initializationLabel(labels: Record<string, string>, key?: string): stri
 
 const DecimalSchema = z.string().regex(/^-?\d+(?:\.\d+)?$/);
 const FieldIssueSchema = z.object({ field: z.string(), message: z.string() });
+const ByteCountSchema = z.string().regex(/^\d{1,20}$/);
+const DiskFailureSchema = z.object({
+  active_bytes: ByteCountSchema,
+  failed_awaiting_reclaim_bytes: ByteCountSchema,
+  instances: z.array(z.object({
+    disk_bytes: ByteCountSchema,
+    instance_id: z.string().regex(/^[1-9]\d{0,19}$/),
+    name: z.string().max(128).optional().catch(undefined),
+  })).optional().catch(undefined),
+});
+const DiskAdmissionSchema = DiskFailureSchema.extend({
+  available: ByteCountSchema,
+  limit: ByteCountSchema,
+  requested: ByteCountSchema,
+  resource: z.literal('disk_bytes'),
+  scope: z.enum(['user_quota', 'node_capacity', 'resident_capacity']),
+  unit: z.literal('bytes'),
+  used: ByteCountSchema,
+});
+const DISK_ADMISSION_CODES = {
+  node_capacity: 'node_capacity_unavailable',
+  resident_capacity: 'resident_capacity_unavailable',
+  user_quota: 'quota_exceeded',
+};
+
+/** Credential-bearing requests may expose only the numeric fields of a disk
+ * admission error; never trust echoed message/action or instance names. */
+export function creationErrorFeedback(error: ApiError, admin = false): ErrorText {
+  const parsed = DiskAdmissionSchema.safeParse(error.details);
+  if (error.status === 409 && parsed.success && DISK_ADMISSION_CODES[parsed.data.scope] === error.code) {
+    const { instances, ...usage } = parsed.data;
+    const blocked = usage.scope === 'user_quota'
+      ? '请减少磁盘申请量、删除不再需要的实例，或联系管理员调整配额。'
+      : '请减少磁盘申请量或选择其他节点。';
+    const reclaim = usage.failed_awaiting_reclaim_bytes === '0'
+      ? ''
+      : admin
+        ? '失败实例仍占用磁盘配额，请查看关联任务，待确认回收后重试。'
+        : '失败实例仍占用磁盘配额，请等待回收；如持续受阻，请联系管理员核对。';
+    return publicErrorText({
+      code: error.code,
+      details: {
+        ...usage,
+        action: blocked + reclaim,
+        instances: instances?.map(({ disk_bytes, instance_id }) => ({ disk_bytes, instance_id })),
+      },
+      message: '',
+    }, error.requestId);
+  }
+  return describeError(new ApiError(error.status, { code: error.code, details: null, message: '' }, error.requestId, error.retryAfter));
+}
 
 /** 只解释公开契约中的字段，不将任意 details 对象/上游内容打印给用户。 */
 export const ErrorDetailsSchema = z.object({
@@ -192,6 +246,7 @@ const RESOURCES: Record<string, string> = {
 
 export interface ErrorText {
   code: string;
+  diskInstances?: z.infer<typeof DiskFailureSchema>['instances'];
   /** 可操作的补充说明，与主提示分开展示。 */
   details: string[];
   requestId: string;
@@ -245,6 +300,7 @@ function publicErrorText(error: PublicError, requestId = ''): ErrorText {
   if (end < fullText.length) details.push(fullText.slice(end).trim());
   const parsed = ErrorDetailsSchema.safeParse(error.details);
   const d = parsed.success ? parsed.data : null;
+  const disk = d?.unit === 'bytes' && d.resource === 'disk_bytes' ? DiskFailureSchema.safeParse(error.details) : undefined;
   if (d) {
     const scope = d.scope ? SCOPES[d.scope] : undefined;
     const resource = d.resource ? RESOURCES[d.resource] : undefined;
@@ -300,6 +356,9 @@ function publicErrorText(error: PublicError, requestId = ''): ErrorText {
       return alreadyShown ? [] : [`${label} ${formatted}`];
     });
     append(figures.join('；'));
+    if (disk?.success) {
+      append(`普通实例占用 ${formatBytes(disk.data.active_bytes)}；失败待回收 ${formatBytes(disk.data.failed_awaiting_reclaim_bytes)}`);
+    }
     if (d.field && !fullText.includes(d.field)) append(`字段：${d.field}`);
     if (d.fields) {
       const issues = Array.isArray(d.fields)
@@ -318,7 +377,10 @@ function publicErrorText(error: PublicError, requestId = ''): ErrorText {
     }
     if (d.action && hasChinese(d.action)) append(d.action);
   }
-  return { code: error.code, details, requestId, stage: d?.stage ?? '', text };
+  return {
+    code: error.code, details, requestId, stage: d?.stage ?? '', text,
+    ...(disk?.success && disk.data.instances?.length ? { diskInstances: disk.data.instances } : {}),
+  };
 }
 
 export function describeError(error: unknown): ErrorText {

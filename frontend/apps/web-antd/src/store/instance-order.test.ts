@@ -20,20 +20,9 @@ vi.mock('@vben/stores', () => ({ useAccessStore: () => runtime.access }));
 vi.mock('./auth', () => ({ useAuthStore: () => runtime.auth }));
 vi.mock('./tasks', () => ({ useTaskStore: () => ({ track: runtime.track }) }));
 vi.mock('#/api/backend', () => ({ memberApi: { create: runtime.create, quote: runtime.quote, creditAccount: runtime.credit } }));
-vi.mock('#/api/request', () => ({
+vi.mock(import('#/api/request'), async (importOriginal) => ({
+  ...await importOriginal(),
   newIdempotencyKey: () => `key-${++runtime.key}`,
-  ApiError: class extends Error {
-    code: string;
-    details: unknown;
-    constructor(public status: number, body: { code: string; details: unknown; message: string }, public requestId: string, public retryAfter: null | number) {
-      super(body.message);
-      this.code = body.code;
-      this.details = body.details;
-    }
-  },
-}));
-vi.mock('#/locales/errors', () => ({
-  describeError: (error: ApiError) => ({ code: error.code, details: error.details ? [error.message] : [], requestId: error.requestId, stage: '', text: error.message || '安全错误提示' }),
 }));
 
 function selection(): InstanceOrderSelection & { account: NonNullable<InstanceOrderSelection['account']> } {

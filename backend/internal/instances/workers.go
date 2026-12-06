@@ -142,11 +142,59 @@ func workerStep(ctx context.Context, a *platform.App, j platform.Job, key string
 // before waiting. A missing ID after dispatch can only be resolved by observation.
 func workerOperation(ctx context.Context, a *platform.App, j platform.Job, key string, send func() (map[string]any, error), confirmed func() (bool, error)) (out platform.Row, operationErr error) {
 	if initializationStage(key) {
-		defer func() { operationErr = initializationOperationError(ctx, key, operationErr) }()
+		defer func() {
+			var failed *platform.NativeOperationError
+			if !errors.As(operationErr, &failed) {
+				operationErr = initializationOperationError(ctx, key, operationErr)
+			}
+		}()
 	}
 	old, err := workerStep(ctx, a, j, key)
 	if err != nil {
 		return nil, err
+	}
+	settle := func(step platform.Row, op string) (platform.Row, error) {
+		if n, retained := retainedInitializationExit(step); retained {
+			return nil, platform.Unknown(initializationProcessError(key, n))
+		}
+		var waitErr error
+		if failure := platform.RetainedTaskOperationFailure(step); failure != nil {
+			waitErr = failure
+		} else {
+			result, err := a.WaitOperation(ctx, j.NodeID, op)
+			if err == nil {
+				m, err := workerMetadata(result)
+				if err != nil {
+					return nil, platform.Unknown(err)
+				}
+				if err = workerValidateOperation(ctx, a, j, key, op, step, m); err != nil {
+					return nil, err
+				}
+				if err = a.Step(ctx, j, key, op, "succeeded"); err != nil {
+					return nil, platform.Unknown(err)
+				}
+				return m, nil
+			}
+			var failure *platform.NativeOperationError
+			if errors.As(err, &failure) {
+				if journalErr := a.RecordTaskOperationFailure(ctx, step, failure); journalErr != nil {
+					return nil, platform.Unknown(journalErr)
+				}
+			}
+			waitErr = err
+		}
+		if confirmed != nil {
+			if ok, err := confirmed(); err == nil && ok {
+				if err := a.Step(ctx, j, key, op, "succeeded"); err != nil {
+					return nil, platform.Unknown(err)
+				}
+				return platform.Row{}, nil
+			}
+		}
+		if nativeMissing(waitErr) && ctx.Value(creationCleanupAuthorityKey{}) == j.ID && platform.Text(step["status"]) != "succeeded" {
+			return nil, platform.Unknown(cleanupMissingTerminalProof())
+		}
+		return nil, platform.Unknown(waitErr)
 	}
 	if old != nil {
 		if platform.Text(old["status"]) == "cancelled" {
@@ -154,30 +202,7 @@ func workerOperation(ctx context.Context, a *platform.App, j platform.Job, key s
 		}
 		op := platform.Text(old["operation_id"])
 		if op != "" {
-			v, e := a.WaitOperation(ctx, j.NodeID, op)
-			if e != nil {
-				if confirmed != nil {
-					ok, observeErr := confirmed()
-					if observeErr == nil && ok {
-						if stepErr := a.Step(ctx, j, key, op, "succeeded"); stepErr != nil {
-							return nil, platform.Unknown(stepErr)
-						}
-						return platform.Row{}, nil
-					}
-				}
-				return nil, platform.Unknown(e)
-			}
-			m, e := workerMetadata(v)
-			if e != nil {
-				return nil, platform.Unknown(e)
-			}
-			if e = workerValidateOperation(ctx, a, j, key, op, m); e != nil {
-				return nil, e
-			}
-			if e = a.Step(ctx, j, key, op, "succeeded"); e != nil {
-				return nil, platform.Unknown(e)
-			}
-			return m, nil
+			return settle(old, op)
 		}
 		if platform.Text(old["status"]) == "succeeded" {
 			return platform.Row{}, nil
@@ -193,6 +218,9 @@ func workerOperation(ctx context.Context, a *platform.App, j platform.Job, key s
 				}
 				return platform.Row{}, nil
 			}
+		}
+		if ctx.Value(creationCleanupAuthorityKey{}) == j.ID {
+			return nil, platform.Unknown(unresolvedStuckSubmission())
 		}
 		return nil, platform.Unknown(errors.New("operation submission is ambiguous; observation cannot authorize replay"))
 	}
@@ -252,30 +280,8 @@ func workerOperation(ctx context.Context, a *platform.App, j platform.Job, key s
 	if err = a.Step(ctx, j, key, op, "waiting"); err != nil {
 		return nil, platform.Unknown(err)
 	}
-	v, err = a.WaitOperation(ctx, j.NodeID, op)
-	if err != nil {
-		if confirmed != nil {
-			ok, observeErr := confirmed()
-			if observeErr == nil && ok {
-				if stepErr := a.Step(ctx, j, key, op, "succeeded"); stepErr != nil {
-					return nil, platform.Unknown(stepErr)
-				}
-				return platform.Row{}, nil
-			}
-		}
-		return nil, platform.Unknown(err)
-	}
-	m, err := workerMetadata(v)
-	if err != nil {
-		return nil, platform.Unknown(err)
-	}
-	if err = workerValidateOperation(ctx, a, j, key, op, m); err != nil {
-		return nil, err
-	}
-	if err = a.Step(ctx, j, key, op, "succeeded"); err != nil {
-		return nil, platform.Unknown(err)
-	}
-	return m, nil
+	step := platform.Row{"task_id": j.ID, "step_key": key, "attempt": j.LeaseGeneration, "node_id": j.NodeID, "operation_id": op}
+	return settle(step, op)
 }
 func workerInstance(ctx context.Context, a *platform.App, j platform.Job) (platform.Row, error) {
 	r, err := platform.Get(a.DB.WithContext(ctx), "instances", j.InstanceID, false)
@@ -718,6 +724,11 @@ func runCreateWork(ctx context.Context, a *platform.App, j platform.Job) error {
 		if ctx.Value(workerRecoveryKey{}) != nil {
 			return workerUnknown(ctx, a, j, r, platform.E(409, "creation_dispatch_unconfirmed", "历史创建任务没有可确认的派发记录，未自动重新创建；请管理员核对节点与资源预留后处理。"))
 		}
+		if platform.Bool(object(body["config"])["nvidia.runtime"]) {
+			if err = workerNVIDIAReady(ctx, a, j.NodeID); err != nil {
+				return workerCreatePreflightFailed(ctx, a, j, r, err)
+			}
+		}
 		if err = a.Step(ctx, j, "create.preflight", "", "succeeded"); err != nil {
 			return workerCreatePreflightFailed(ctx, a, j, r, err)
 		}
@@ -841,7 +852,8 @@ func runLifecycle(ctx context.Context, a *platform.App, j platform.Job) error {
 	if err != nil {
 		return err
 	}
-	if _, _, err = workerObserve(ctx, a, r); err != nil {
+	native, _, err := workerObserve(ctx, a, r)
+	if err != nil {
 		return workerUnknown(ctx, a, j, r, err)
 	}
 	p, err := workerParams(j)
@@ -921,6 +933,11 @@ func runLifecycle(ctx context.Context, a *platform.App, j platform.Job) error {
 				}
 				return e
 			}
+			if action != "stop" && nativeNeedsNVIDIARuntime(r, native) {
+				if e = workerNVIDIAReady(ctx, a, j.NodeID); e != nil {
+					return workerRejectNVIDIAStart(ctx, a, j, r, state, e)
+				}
+			}
 		}
 		timeout := uint64(30)
 		if platform.Text(p["reason"]) == "automatic_gpu_idle" {
@@ -958,18 +975,22 @@ func runLifecycle(ctx context.Context, a *platform.App, j platform.Job) error {
 		if errors.Is(err, workerSkipped) {
 			return skip()
 		}
-		if err != nil && action == "stop" && platform.Text(p["reason"]) == "automatic_gpu_idle" && !platform.Bool(p["force"]) {
+		var operationFailure *platform.NativeOperationError
+		if errors.As(err, &operationFailure) && action == "stop" && platform.Text(p["reason"]) == "automatic_gpu_idle" && !platform.Bool(p["force"]) {
+			if prior != nil {
+				forced, stepErr := workerStep(ctx, a, j, "state.idle-force-stop")
+				if stepErr != nil {
+					return workerUnknown(ctx, a, j, r, stepErr)
+				}
+				if forced == nil {
+					return workerUnknown(ctx, a, j, r, err)
+				}
+			}
 			policy, policyErr := a.InstancePolicy(ctx, r, "gpu-idle")
 			if policyErr != nil {
 				return workerUnknown(ctx, a, j, r, policyErr)
 			}
 			if platform.Bool(policy["allow_force_stop"]) {
-				var operationError *platform.HTTPError
-				if errors.As(err, &operationError) && operationError.Code == "operation_failed" {
-					if stepErr := a.Step(ctx, j, "state."+action, "", "failed"); stepErr != nil {
-						return workerUnknown(ctx, a, j, r, stepErr)
-					}
-				}
 				current, currentErr := workerInstance(ctx, a, j)
 				if currentErr != nil {
 					return workerUnknown(ctx, a, j, r, currentErr)
@@ -1202,11 +1223,16 @@ func workerInitialize(ctx context.Context, a *platform.App, j platform.Job, r pl
 
 // Exec operation completion only proves transport completion. Persist success
 // only after inspecting the process exit status, including during recovery.
-func workerValidateOperation(ctx context.Context, a *platform.App, j platform.Job, key, op string, result platform.Row) error {
+func workerValidateOperation(ctx context.Context, a *platform.App, j platform.Job, key, op string, step, result platform.Row) error {
 	if !initializationStage(key) {
 		return nil
 	}
 	n, known := initializationExit(result)
+	if known && n != 0 {
+		if err := a.RecordTaskInitializationExit(ctx, step, n); err != nil {
+			return platform.Unknown(err)
+		}
+	}
 	if !known || n != 0 {
 		status := "failed"
 		var err error
@@ -1215,12 +1241,8 @@ func workerValidateOperation(ctx context.Context, a *platform.App, j platform.Jo
 			err = initializationError(key, "initialization_result_unknown", "result_unknown", "unknown", nil)
 		} else if key != "init.template" {
 			err = workerCloudInitDiagnostic(ctx, a, j, key, n)
-		} else if n == 124 {
-			err = initializationError(key, "initialization_timeout", "timeout", "unknown", &n)
-		} else if n == 137 {
-			err = initializationTerminatedError(key, n)
 		} else {
-			err = initializationError(key, "initialization_script_failed", "script_exit_nonzero", "unknown", &n)
+			err = initializationProcessError(key, n)
 		}
 		if stepErr := a.Step(context.WithoutCancel(ctx), j, key, op, status); stepErr != nil {
 			return platform.Unknown(err)
@@ -1228,6 +1250,20 @@ func workerValidateOperation(ctx context.Context, a *platform.App, j platform.Jo
 		return platform.Unknown(err)
 	}
 	return nil
+}
+
+func initializationProcessError(key string, n int64) error {
+	if key != "init.template" {
+		return cloudInitDiagnosticError(key, n, -1)
+	}
+	switch n {
+	case 124:
+		return initializationError(key, "initialization_timeout", "timeout", "unknown", &n)
+	case 137:
+		return initializationTerminatedError(key, n)
+	default:
+		return initializationError(key, "initialization_script_failed", "script_exit_nonzero", "unknown", &n)
+	}
 }
 func workerExit(operation platform.Row) error {
 	metadata := object(operation["metadata"])
@@ -2110,6 +2146,9 @@ func runReconcile(ctx context.Context, a *platform.App, j platform.Job) error {
 		}
 		if forceStoppedSource(source) {
 			return reconcileForceStopped(ctx, a, j, source)
+		}
+		if platform.Text(source["task_type"]) == "instance.creation_cleanup" {
+			return reconcileCreationCleanup(ctx, a, j, sourceID, platform.Text(p["cleanup_source_revision"]))
 		}
 	}
 	if j.InstanceID != 0 {

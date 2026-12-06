@@ -13,17 +13,18 @@ import type { instancesApi } from '#/api/backend';
 import { ApiError, newIdempotencyKey } from '#/api/request';
 import ConfirmAction from '#/components/confirm-action.vue';
 import ErrorFeedback from '#/components/error-feedback.vue';
-import { errorToast, trackAccepted } from '#/composables/api';
+import { trackAccepted } from '#/composables/api';
 import { describeError } from '#/locales/errors';
 import { bytesToGib, formatBytes, gibToBytes } from '#/utils/format';
 
-const props = defineProps<{ api: Pick<typeof instancesApi, 'resize' | 'resizeLimits'>; etag: null | string; instance: Instance; disabled?: boolean }>();
+const props = defineProps<{ adminTaskLinks?: boolean; api: Pick<typeof instancesApi, 'resize' | 'resizeLimits'>; etag: null | string; instance: Instance; disabled?: boolean }>();
 const emit = defineEmits<{ done: []; unresolved: [value: boolean]; submitting: [value: boolean] }>();
 const open = defineModel<boolean>('open', { default: false });
 
 const GIB = 1024n ** 3n;
 const form = ref({ disk_gib: 0, memory_gib: 0, vcpus: 0 });
 const pending = ref(false);
+const submitError = ref<ReturnType<typeof describeError> | null>(null);
 watch(pending, (value) => emit('submitting', value), { flush: 'sync' });
 const frozen = ref<null | { id: string; body: { confirm_restart?: boolean; resources: Resources }; etag: string | null; key: string }>(null);
 watch(frozen, (value) => emit('unresolved', !!value), { flush: 'sync' });
@@ -62,6 +63,7 @@ watch([open, () => props.instance.id], ([visible]) => {
   ++limitsRequest;
   limits.value = null;
   limitsError.value = null;
+  submitError.value = null;
   limitsLoading.value = false;
   if (!visible) return;
   const r = props.instance.resources;
@@ -187,6 +189,7 @@ async function submit() {
   const request = frozen.value;
   const token = generation;
   pending.value = true;
+  submitError.value = null;
   try {
     const res = await props.api.resize(request.id, request.body, { ifMatch: request.etag, key: request.key });
     if (token !== generation) return false;
@@ -200,7 +203,7 @@ async function submit() {
       frozen.value = null;
       emit('done');
     }
-    errorToast(failure);
+    submitError.value = describeError(failure);
     return false;
   } finally { if (token === generation) pending.value = false; }
 }
@@ -216,6 +219,7 @@ async function submit() {
     title="修改实例规格"
   >
     <Alert v-if="frozen" class="mb-3" type="warning" message="提交结果尚未确认，原配置和请求已锁定。再次确认仅重试原请求，请勿重复发起规格修改。" show-icon />
+    <ErrorFeedback v-if="submitError" :feedback="submitError" :admin-task-links="adminTaskLinks" class="mb-3" />
     <Alert v-if="limitsLoading" class="mb-3" message="正在读取所有者配额和节点可用容量，暂不可提交。" show-icon type="info" />
     <Alert v-else-if="limitsError" class="mb-3" :message="describeError(limitsError).text" show-icon type="error">
       <template #description><ErrorFeedback :feedback="describeError(limitsError)" hide-message /></template>

@@ -26,6 +26,9 @@ type nvidiaCreationNative struct {
 	creates          int
 	starts           int
 	observed         bool
+	readiness        string
+	breakBeforeStart bool
+	probes           int
 }
 
 func (n *nvidiaCreationNative) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -33,6 +36,18 @@ func (n *nvidiaCreationNative) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	defer n.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	respond := func(v any) { _ = json.NewEncoder(w).Encode(v) }
+	if r.Method == http.MethodGet && r.URL.Path == "/agent/v1/nvidia/readiness" {
+		n.probes++
+		status := n.readiness
+		if status == "" {
+			status = "ready"
+		}
+		if n.breakBeforeStart && n.creates != 0 {
+			status = "driver_library_mismatch"
+		}
+		respond(platform.Row{"status": status})
+		return
+	}
 	if r.URL.Query().Get("project") != "default" {
 		n.t.Errorf("native request escaped frozen project: %s", r.URL)
 	}
@@ -116,6 +131,45 @@ func (n *nvidiaCreationNative) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	}
 }
 
+func TestMySQLNvidiaReadinessBlocksCreateAndStartBeforeDispatch(t *testing.T) {
+	for _, beforeStart := range []bool{false, true} {
+		name := "before_create"
+		if beforeStart {
+			name = "before_start"
+		}
+		t.Run(name, func(t *testing.T) {
+			n := &nvidiaCreationNative{t: t, wantRuntime: true, breakBeforeStart: beforeStart}
+			if !beforeStart {
+				n.readiness = "driver_library_mismatch"
+			}
+			db, a, job, _, _ := creationCleanupDB(t, n)
+			if err := db.Exec("DELETE FROM gpu_allocations").Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Table("instances").Where("id=15").Update("incus_config_snapshot", `{"creation":{"nvidia_runtime":true}}`).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := runCreate(t.Context(), a, job); platform.PublicError(err, true)["code"] != "nvidia_driver_library_mismatch" {
+				t.Fatalf("expected actionable mismatch error: %v", err)
+			}
+			wantCreates := 0
+			if beforeStart {
+				wantCreates = 1
+			}
+			n.mu.Lock()
+			creates, starts, probes := n.creates, n.starts, n.probes
+			n.mu.Unlock()
+			if creates != wantCreates || starts != 0 || probes != wantCreates+1 {
+				t.Fatalf("native operation bypassed preflight: creates=%d starts=%d probes=%d", creates, starts, probes)
+			}
+			instance, err := platform.Get(db, "instances", 15, false)
+			if err != nil || instance["creation_failed_at"] == nil || (instance["deleted_at"] != nil) == beforeStart {
+				t.Fatalf("unexpected failure reservation state: %v (%v)", instance, err)
+			}
+		})
+	}
+}
+
 func TestMySQLNvidiaRuntimeCreationFrozenCapability(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -149,10 +203,17 @@ func TestMySQLNvidiaRuntimeCreationFrozenCapability(t *testing.T) {
 				t.Fatal(err)
 			}
 			n.mu.Lock()
-			creates, starts, observed := n.creates, n.starts, n.observed
+			creates, starts, observed, probes := n.creates, n.starts, n.observed, n.probes
 			n.mu.Unlock()
 			if creates != 1 || starts != 1 || !observed {
 				t.Fatalf("native create/observe/start flow missing: creates=%d starts=%d observed=%t", creates, starts, observed)
+			}
+			wantProbes := 0
+			if tc.wantRuntime {
+				wantProbes = 2
+			}
+			if probes != wantProbes {
+				t.Fatalf("wrong NVIDIA preflight count: got %d, want %d", probes, wantProbes)
 			}
 			instance, err := platform.Get(db, "instances", 15, false)
 			if err != nil || platform.Text(instance["provisioning_state"]) != "ready" || !platform.Bool(object(instance["incus_config_snapshot"])["creation_delivered"]) {

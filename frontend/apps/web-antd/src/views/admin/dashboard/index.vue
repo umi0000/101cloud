@@ -311,7 +311,10 @@ onMounted(refresh);
         >
           <template #bodyCell="{ column, record }">
             <template v-if="column.key === 'time'"><TimeText :value="record.occurred_at" /></template>
-            <template v-else-if="column.key === 'actor'"><UserName :id="record.actor_user_id" link /></template>
+            <template v-else-if="column.key === 'actor'">
+              <span v-if="record.event_type === 'instance.unexpected_stop'" class="text-muted-foreground">未归因</span>
+              <UserName v-else :id="record.actor_user_id" link />
+            </template>
             <template v-else-if="column.key === 'event'">{{ AUDIT_EVENTS[record.event_type] ?? record.event_type }}</template>
             <template v-else-if="column.key === 'resource'">
               <span class="font-mono text-xs">{{ record.resource_type }}{{ record.resource_id ? ` #${record.resource_id}` : '' }}</span>

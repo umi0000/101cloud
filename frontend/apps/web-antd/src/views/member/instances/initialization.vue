@@ -226,6 +226,8 @@ function enterInstance() {
           <p>资源清理：{{ cleanupLabels[task.creation_cleanup.status] }}</p>
           <p>退款状态：{{ billingLabels[task.creation_cleanup.billing_status] }}</p>
           <p>未成功交付不收费，清理等待期间也不计费。</p>
+          <p v-if="task.creation_cleanup.task_id">清理任务 #{{ task.creation_cleanup.task_id }}</p>
+          <ErrorFeedback v-if="task.creation_cleanup.error" :feedback="describeError(task.creation_cleanup.error)" />
         </div>
         <ErrorFeedback v-for="(feedback, index) in taskFeedback" :key="index" class="mb-4" :feedback="feedback" />
         <p v-if="!taskFeedback.length" class="mb-4 text-sm">未记录具体失败原因，请联系管理员检查原任务。</p>

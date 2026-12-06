@@ -10405,7 +10405,7 @@
         "tags": [
           "admin"
         ],
-        "description": "Administrator required. Unknown tasks use their safe reconciler. Force-stopped tasks use GET-only external reconciliation without replay or native mutations; original cancelled history remains intact. Historical instance.gpu barriers may clear only with proven predispatch safety: restore only own releasing sources, release only own unconfigured/unobserved reserved targets and end only held target usage. Preserve active/configured targets and historical billing. Unknown status alone is not dispatch proof; dispatched or ambiguous tasks remain locked.",
+        "description": "Administrator required. Unknown tasks use their safe reconciler. Failed-creation cleanup requeues the original cleanup journal to recheck native evidence without replaying creation or start. Force-stopped tasks use GET-only external reconciliation without replay or native mutations; original cancelled history remains intact. Historical instance.gpu barriers may clear only with proven predispatch safety: restore only own releasing sources, release only own unconfigured/unobserved reserved targets and end only held target usage. Preserve active/configured targets and historical billing. Unknown status alone is not dispatch proof; dispatched or ambiguous tasks remain locked.",
         "parameters": [
           {
             "in": "path",
@@ -11524,7 +11524,11 @@
                   "properties": {
                     "data": {
                       "type":"object",
-                      "properties":{"plan_revision":{"type":"string","pattern":"^[1-9][0-9]*$"}},
+                      "properties": {
+                        "plan_revision": {"type":"string","pattern":"^[1-9][0-9]*$"},
+                        "disk_quota": {"$ref":"#/components/schemas/DiskQuotaBreakdown"},
+                        "node_disk_capacity": {"$ref":"#/components/schemas/DiskQuotaBreakdown"}
+                      },
                       "required":["plan_revision"],
                       "additionalProperties":true,
                       "description":"Quote price details, policy_versions, expires_at, admissible and reasons. Submit plan_revision on creation; missing or changed revision returns 409 plan_changed before side effects."
@@ -13030,7 +13034,9 @@
             "properties": {
               "status": { "type": "string", "enum": ["pending", "cleaning", "unknown", "completed"] },
               "billing_status": { "type": "string", "enum": ["pending", "refunded"] },
-              "instance_name": { "type": "string" }
+              "instance_name": { "type": "string" },
+              "task_id": {"type":"string","pattern":"^[1-9][0-9]*$"},
+              "error": {"$ref":"#/components/schemas/Error/properties/error"}
             },
             "additionalProperties": false
           },
@@ -13729,10 +13735,36 @@
         ],
         "additionalProperties": false
       },
+      "DiskQuotaBreakdown": {
+        "type": "object",
+        "description": "Allocated capacity, not filesystem usage. The total includes failed instances until safe reclamation; instance details are visible only to authorized callers.",
+        "properties": {
+          "used_bytes": {"type":"string","pattern":"^[0-9]+$"},
+          "active_bytes": {"type":"string","pattern":"^[0-9]+$"},
+          "failed_awaiting_reclaim_bytes": {"type":"string","pattern":"^[0-9]+$"},
+          "limit_bytes": {"type":"string","pattern":"^[0-9]+$"},
+          "available_bytes": {"type":"string","pattern":"^[0-9]+$"},
+          "requested_bytes": {"type":"string","pattern":"^[0-9]+$"},
+          "instances": {
+            "type":"array",
+            "items": {
+              "type":"object",
+              "properties": {
+                "instance_id":{"type":"string","pattern":"^[1-9][0-9]*$"},
+                "name":{"type":"string"},
+                "disk_bytes":{"type":"string","pattern":"^[0-9]+$"}
+              },
+              "required":["instance_id","name","disk_bytes"]
+            }
+          }
+        },
+        "required":["used_bytes","active_bytes","failed_awaiting_reclaim_bytes"]
+      },
       "LimitsView": {
         "description": "Effective quota object returned by GET /me (limits), GET and PUT /admin/users/{id}/limits.",
         "type": "object",
         "properties": {
+          "disk_quota": {"$ref":"#/components/schemas/DiskQuotaBreakdown"},
           "id": {
             "type": "string",
             "pattern": "^[1-9][0-9]*$"

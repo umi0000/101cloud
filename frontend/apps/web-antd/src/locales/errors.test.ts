@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 
-import { describeError, describeTaskError } from './errors';
+import { ApiError } from '#/api/request';
 
-const error = (details: unknown, code = 'initialization_cloud_init_degraded') => ({
+import { creationErrorFeedback, describeError, describeTaskError } from './errors';
+
+const error = (details: Record<string, unknown> | null, code = 'initialization_cloud_init_degraded') => ({
   code, message: '内部日志：密码 secret-user-data', details,
 });
 describe('Pt error presentation', () => {
@@ -20,6 +22,25 @@ describe('Pt error presentation', () => {
     expect(details.available).toBe('0.049999');
     expect(describeError(error({ unit: 'count', requested: '1.250000' }, 'quota_exceeded')).details)
       .toContain('本次申请 1.250000');
+  });
+});
+
+describe('disk admission diagnostics', () => {
+  it('shows remaining disk and separates failed reservations without rendering create-request text', () => {
+    const details = {
+      resource: 'disk_bytes', scope: 'user_quota', unit: 'bytes',
+      used: '107374182400', requested: '53687091200', limit: '107374182400', available: '0',
+      active_bytes: '0', failed_awaiting_reclaim_bytes: '107374182400', action: '密码 不可显示',
+      instances: [{ instance_id: '17', name: '密码 不可显示', disk_bytes: '107374182400' }],
+    };
+    const feedback = creationErrorFeedback(new ApiError(409, error(details, 'quota_exceeded'), 'rid', null));
+    expect(feedback.details).toContain('已用 100 GiB；本次申请 50 GiB；上限 100 GiB；可用 0 B');
+    expect(feedback.details).toContain('普通实例占用 0 B；失败待回收 100 GiB');
+    expect(feedback.diskInstances).toEqual([{ instance_id: '17', disk_bytes: '107374182400' }]);
+    expect(JSON.stringify(feedback)).not.toMatch(/密码|不可显示|secret-user-data/);
+    const invalid = creationErrorFeedback(new ApiError(409, error({ ...details, used: '10.5' }, 'quota_exceeded'), 'rid', null));
+    expect(invalid.diskInstances).toBeUndefined();
+    expect(invalid.details).toEqual([]);
   });
 });
 

@@ -335,6 +335,10 @@ func Register(a *platform.App, user, admin *gin.RouterGroup) {
 	admin.POST("/instances/:id/delete", platform.Handle(func(c *gin.Context) (any, error) {
 		return lifecycle(c, a, "delete")
 	}))
+	registerTaskReconciliation(a, admin)
+}
+
+func registerTaskReconciliation(a *platform.App, admin *gin.RouterGroup) {
 	admin.POST("/tasks/:id/reconcile", platform.Handle(func(c *gin.Context) (any, error) {
 		id, e := platform.ID(c, "id")
 		if e != nil {
@@ -350,11 +354,24 @@ func Register(a *platform.App, user, admin *gin.RouterGroup) {
 		if e = platform.Decode(c, &struct{}{}); e != nil {
 			return nil, e
 		}
+		if platform.Text(r["task_type"]) == "instance.create" {
+			instance, err := platform.Get(platform.DB(c, a), "instances", platform.Uint(r["instance_id"]), false)
+			if err != nil {
+				return nil, err
+			}
+			if instance["creation_failed_at"] != nil {
+				return nil, conflict("creation_retired", "失败创建不可重放；如需协调回收，请选择原安全清理任务。")
+			}
+		}
 		stopped := platform.Text(r["status"]) == "cancelled" && platform.Text(r["error_code"]) == "task_force_stopped" && platform.Bool(object(object(r["result_redacted"])["force_stop"])["requires_reconciliation"])
 		if platform.Text(r["status"]) != "unknown" && !stopped {
 			return nil, conflict("task_not_unknown", "Only unknown or force-stopped tasks with retained evidence require reconciliation")
 		}
-		out, e := platform.Enqueue(platform.DB(c, a), "instance.reconcile", platform.Uint(r["user_id"]), platform.Uint(r["node_id"]), platform.Uint(r["instance_id"]), false, platform.Row{"source_task_id": id, "read_only_force_stop_reconcile": stopped})
+		params := platform.Row{"source_task_id": id, "read_only_force_stop_reconcile": stopped}
+		if !stopped && platform.Text(r["task_type"]) == "instance.creation_cleanup" {
+			params["cleanup_source_revision"] = platform.Text(r["revision"])
+		}
+		out, e := platform.Enqueue(platform.DB(c, a), "instance.reconcile", platform.Uint(r["user_id"]), platform.Uint(r["node_id"]), platform.Uint(r["instance_id"]), false, params)
 		if e != nil {
 			return nil, e
 		}
@@ -531,6 +548,9 @@ func lifecycle(c *gin.Context, a *platform.App, action string) (any, error) {
 		}
 		reserved := in.Resources
 		if restart {
+			if e = checkNativeNVIDIARuntime(c.Request.Context(), a, r); e != nil {
+				return nil, e
+			}
 			// Keep the larger reservation until native resize is confirmed: the
 			// old guest still consumes its original resources before STOP.
 			reserved.VCPUs = max(reserved.VCPUs, platform.Uint(r["vcpus"]))
@@ -812,6 +832,9 @@ func taskDTO(db *gorm.DB, r platform.Row) (platform.Row, error) {
 	} else if platform.Text(r["status"]) == "succeeded" || platform.Text(r["status"]) == "cancelled" {
 		out["next_action"] = "none"
 	}
+	if platform.Text(r["task_type"]) == "instance.creation_cleanup" && platform.Text(r["status"]) == "unknown" && !platform.Stamp(r["next_attempt_at"]).IsZero() {
+		out["next_action"] = "wait_cleanup"
+	}
 	if platform.Text(r["task_type"]) == "instance.create" {
 		instance, err := platform.Get(db, "instances", platform.Uint(r["instance_id"]), false)
 		if err != nil {
@@ -828,10 +851,9 @@ func taskDTO(db *gorm.DB, r platform.Row) (platform.Row, error) {
 			}
 			status := platform.Text(instance["creation_cleanup_state"])
 			out["resource_reservations_released"] = status == "completed"
-			out["creation_cleanup"] = platform.Row{"status": status, "billing_status": billingStatus, "instance_name": platform.Text(instance["logical_name"])}
-			out["next_action"] = "wait_cleanup"
-			if status == "completed" && !pending {
-				out["next_action"] = "inspect_failure"
+			out["creation_cleanup"], out["next_action"], err = creationCleanupSummary(db, instance, status, billingStatus)
+			if err != nil {
+				return nil, err
 			}
 		}
 	}

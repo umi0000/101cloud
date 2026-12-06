@@ -24,7 +24,7 @@ import type { Pinia } from 'pinia';
 
 import { memberApi } from '#/api/backend';
 import { ApiError, newIdempotencyKey } from '#/api/request';
-import { describeError } from '#/locales/errors';
+import { creationErrorFeedback, describeError } from '#/locales/errors';
 import { emptyLoginDraft, imageSupportsLogin, validateLoginDraft } from '#/utils/instance-login';
 import { creationResultUncertain } from '#/utils/order-intent';
 import { quoteFitsAvailableCredit, quoteHasValidAmounts, sameOrderTerms } from '#/utils/order-terms';
@@ -358,7 +358,7 @@ export const useInstanceOrderStore = defineStore('instance-order', () => {
       if (!current(token)) return null;
       // Never expose echoed credential input from a transport/server error in state.
       submitError.value = error instanceof ApiError
-        ? describeError(new ApiError(error.status, { code: error.code, details: null, message: '' }, error.requestId, error.retryAfter))
+        ? creationErrorFeedback(error)
         : { code: 'network_error', details: [], requestId: '', stage: '', text: '创建请求未完成，请使用原请求重试。' };
       const uncertain = creationResultUncertain(error instanceof ApiError ? error.status : undefined, retrying);
       if (!uncertain) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -194,7 +195,7 @@ func TestMySQLFailedCreationCleanupReusesDeleteAndIndependentGPUEvidence(t *test
 }
 
 func TestMySQLFailedCreationCleanupRetainsUnknownMutationsAndForeignIdentity(t *testing.T) {
-	for _, scenario := range []string{"disconnected", "foreign_uuid", "foreign_marker", "ambiguous_original", "original_running", "ambiguous_cleanup_delete"} {
+	for _, scenario := range []string{"disconnected", "foreign_uuid", "foreign_marker", "ambiguous_original", "original_running", "ambiguous_cleanup_delete", "ambiguous_cleanup_stop"} {
 		t.Run(scenario, func(t *testing.T) {
 			var mutations atomic.Int64
 			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -217,7 +218,11 @@ func TestMySQLFailedCreationCleanupRetainsUnknownMutationsAndForeignIdentity(t *
 				}
 				out := platform.Row{"metadata": platform.Row{"name": "test-pending", "config": cfg}}
 				if r.URL.Path == "/1.0/instances" {
-					out["metadata"] = []platform.Row{{"name": "test-pending", "config": cfg}}
+					if scenario == "ambiguous_cleanup_stop" {
+						out["metadata"] = []platform.Row{}
+					} else {
+						out["metadata"] = []platform.Row{{"name": "test-pending", "config": cfg}}
+					}
 				}
 				if strings.HasSuffix(r.URL.Path, "/state") {
 					out["metadata"] = platform.Row{"status": "Stopped"}
@@ -240,6 +245,12 @@ func TestMySQLFailedCreationCleanupRetainsUnknownMutationsAndForeignIdentity(t *
 			}
 			if scenario == "ambiguous_cleanup_delete" {
 				if err := a.Step(t.Context(), job, "delete.native", "", "running"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if scenario == "ambiguous_cleanup_stop" {
+				step := platform.Row{"task_id": job.ID, "step_key": "state.stop", "attempt": 1, "status": "unknown", "parameters_redacted": "{}", "result_redacted": `{"native_dispatch_started":true,"native_dispatch_fenced":true}`}
+				if err := db.Table("task_steps").Create(&step).Error; err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -324,7 +335,215 @@ func TestMySQLHistoricalFailedCreationDiscoveryAndCleanupLeaseRecovery(t *testin
 		t.Fatalf("crash recovery created a second mutation journal: %d %v", count, err)
 	}
 	recovered, _ := platform.Get(db, "tasks", platform.Uint(id), false)
-	if platform.Text(recovered["status"]) != "queued" || platform.Uint(recovered["lease_generation"]) != 2 || mutations.Load() != 0 {
+	if platform.Text(recovered["status"]) != "queued" || platform.Uint(recovered["lease_generation"]) != 2 || !platform.Stamp(recovered["next_attempt_at"]).After(a.Time()) || mutations.Load() != 0 {
 		t.Fatalf("unknown cleanup was not resumed read-only: %+v", recovered)
+	}
+}
+
+func TestMySQLFailedCreateOperationSurvivesIncusRetentionWithoutReplay(t *testing.T) {
+	for _, status := range []int{400, 401} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			var expired atomic.Bool
+			var mutations atomic.Int64
+			const op = "/1.0/operations/create?project=default"
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/1.0/instances":
+					mutations.Add(1)
+					_, _ = fmt.Fprintf(w, `{"type":"async","operation":%q}`, op)
+				case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/1.0/operations/create"):
+					if expired.Load() {
+						w.WriteHeader(404)
+						_, _ = fmt.Fprint(w, `{"type":"error","error_code":404}`)
+						return
+					}
+					_, _ = fmt.Fprintf(w, `{"type":"sync","metadata":{"status_code":%d,"err":"private diagnostic"}}`, status)
+				default:
+					t.Errorf("unexpected upstream %s %s", r.Method, r.URL)
+					w.WriteHeader(500)
+				}
+			})
+			db, a, source, _, _ := creationCleanupDB(t, handler)
+			ctx := t.Context()
+			send := func() (map[string]any, error) {
+				return a.Agent(platform.WithTaskDispatch(ctx, source, "create.native"), source.NodeID, http.MethodPost, "/1.0/instances?project=default", nil)
+			}
+			_, err := workerOperation(ctx, a, source, "create.native", send, nil)
+			var failure *platform.NativeOperationError
+			if !errors.As(err, &failure) {
+				t.Fatalf("initial failure did not retain typed evidence: %v", err)
+			}
+			expired.Store(true)
+			if err := db.Table("tasks").Where("id=?", source.ID).Updates(platform.Row{"lease_generation": 2, "attempt_count": 2}).Error; err != nil {
+				t.Fatal(err)
+			}
+			source.LeaseGeneration++
+			if _, err := workerOperation(ctx, a, source, "create.native", send, nil); !errors.As(err, &failure) || mutations.Load() != 1 {
+				t.Fatalf("old failure was lost or replayed on a new lease: %v, %d mutations", err, mutations.Load())
+			}
+			var steps []platform.Row
+			if err := db.Table("task_steps").Where("task_id=? AND step_key='create.native'", source.ID).Find(&steps).Error; err != nil || len(steps) != 1 || platform.RetainedTaskOperationFailure(steps[0]) == nil || platform.Text(steps[0]["status"]) != "failed" || strings.Contains(platform.Text(steps[0]["result_redacted"]), "private diagnostic") {
+				t.Fatalf("terminal evidence not safely retained in the original attempt: %+v %v", steps, err)
+			}
+			if err := creationQuiescent(ctx, a, source); err != nil {
+				t.Fatalf("typed 404 with durable native proof did not permit further cleanup checks: %v", err)
+			}
+		})
+	}
+}
+
+func TestMySQLCreationCleanupRequiresTyped404AndRetainedProof(t *testing.T) {
+	for _, scenario := range []struct {
+		name, key, body string
+		status          int
+		legacyExit      bool
+		want            string
+	}{
+		{"generic_failed", "create.native", `{"type":"error","error_code":404}`, 404, false, "cleanup_native_terminal_proof_missing"},
+		{"unproven_initialization", "init.template", `{"type":"error","error_code":404}`, 404, false, "cleanup_native_terminal_proof_missing"},
+		{"proven_initialization", "init.template", `{"type":"error","error_code":404}`, 404, true, ""},
+		{"error_envelope_without_404", "init.template", `{"type":"error","error_code":404}`, 503, true, "node_unavailable"},
+		{"bare_404", "init.template", `{"message":"missing"}`, 404, true, "node_unavailable"},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			db, a, source, _, _ := creationCleanupDB(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/1.0/operations/original" {
+					t.Errorf("unexpected upstream %s %s", r.Method, r.URL.Path)
+				}
+				w.WriteHeader(scenario.status)
+				_, _ = fmt.Fprint(w, scenario.body)
+			}))
+			step := platform.Row{"task_id": source.ID, "step_key": scenario.key, "attempt": 1, "status": "failed", "operation_id": "/1.0/operations/original?project=default", "node_id": source.NodeID, "project_name": "default", "parameters_redacted": "{}"}
+			if scenario.legacyExit {
+				exit := int64(7)
+				e := initializationError(scenario.key, "initialization_script_failed", "script_exit_nonzero", "unknown", &exit)
+				step["error_code"] = "initialization_script_failed"
+				step["result_redacted"] = jsonText(platform.Row{"error": platform.PublicError(e, false)})
+			}
+			if err := db.Table("task_steps").Create(&step).Error; err != nil {
+				t.Fatal(err)
+			}
+			err := creationQuiescent(t.Context(), a, source)
+			if scenario.want == "" && err == nil {
+				return
+			}
+			if err == nil || platform.PublicError(err, true)["code"] != scenario.want {
+				t.Fatalf("unexpected quiescence result: %v", err)
+			}
+		})
+	}
+}
+
+func TestMySQLCreationCleanupAdministratorRequeuesOnlySelectedAttempt(t *testing.T) {
+	db, a, source, _, mutations := creationCleanupDB(t)
+	cleanup := failedCleanupJob(t, db, a, source)
+	ctx := t.Context()
+	if err := a.Step(ctx, cleanup, "delete.native", "", "unknown"); err != nil {
+		t.Fatal(err)
+	}
+	setUnknown := func(delay time.Time, attempt uint64) {
+		t.Helper()
+		cause := creationCleanupPublicError(cleanupMissingTerminalProof(), attempt, a.Time())
+		public := platform.PublicError(cause, true)
+		changes := platform.Row{"status": "unknown", "lease_owner": nil, "lease_until": nil, "error_code": public["code"], "result_redacted": jsonText(platform.Row{"error": public}), "revision": gorm.Expr("revision+1")}
+		if delay.IsZero() {
+			changes["next_attempt_at"] = nil
+		} else {
+			changes["next_attempt_at"] = delay
+		}
+		if err := db.Table("tasks").Where("id=?", cleanup.ID).Updates(changes).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := pollFailedCreations(ctx, a); err != nil {
+			t.Fatal(err)
+		}
+		stored, err := platform.Get(db, "tasks", cleanup.ID, false)
+		if err != nil || platform.Text(stored["status"]) != "unknown" {
+			t.Fatalf("poller bypassed the retry delay or administrator hold: %+v %v", stored, err)
+		}
+	}
+	setUnknown(a.Time().Add(time.Hour), 1)
+	setUnknown(time.Time{}, creationCleanupProofAttempts)
+	create, err := platform.Get(db, "tasks", source.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := taskDTO(db, create)
+	if err != nil || view["next_action"] != "administrator_reconcile" || object(view["creation_cleanup"])["task_id"] != "44" || view["resource_reservations_released"] != false {
+		t.Fatalf("retired create does not distinguish manual hold from success: %+v %v", view, err)
+	}
+	app := gin.New()
+	registerTaskReconciliation(a, app.Group("/admin"))
+	request := func(id uint64, row platform.Row) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/admin/tasks/%d/reconcile", id), strings.NewReader(`{}`))
+		req.Header.Set("If-Match", fmt.Sprintf(`"rev-%d"`, platform.Uint(row["revision"])))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		app.ServeHTTP(w, req)
+		return w
+	}
+	if w := request(source.ID, create); w.Code != 409 || !strings.Contains(w.Body.String(), "creation_retired") {
+		t.Fatalf("admin could reconcile retired create: %d %s", w.Code, w.Body.String())
+	}
+	cleanupRow, _ := platform.Get(db, "tasks", cleanup.ID, false)
+	for range 2 {
+		if w := request(cleanup.ID, cleanupRow); w.Code != 202 {
+			t.Fatalf("admin cleanup request rejected: %d %s", w.Code, w.Body.String())
+		}
+	}
+	var wrappers []platform.Row
+	if err := db.Table("tasks").Where("task_type='instance.reconcile'").Order("id").Find(&wrappers).Error; err != nil || len(wrappers) != 2 {
+		t.Fatalf("missing reconciliation wrappers: %+v %v", wrappers, err)
+	}
+	for i, row := range wrappers {
+		j := cleanup
+		j.Type, j.ID, j.Parameters = "instance.reconcile", platform.Uint(row["id"]), json.RawMessage(platform.Text(row["parameters_redacted"]))
+		if err := db.Table("tasks").Where("id=?", j.ID).Updates(platform.Row{"status": "running", "lease_owner": "test", "lease_until": a.Time().Add(time.Minute), "lease_generation": 1}).Error; err != nil {
+			t.Fatal(err)
+		}
+		err := runReconcile(ctx, a, j)
+		stored, lookupErr := platform.Get(db, "tasks", cleanup.ID, false)
+		if lookupErr != nil {
+			t.Fatal(lookupErr)
+		}
+		if i == 0 {
+			if err != nil || platform.Text(stored["status"]) != "queued" || stored["next_attempt_at"] != nil {
+				t.Fatalf("approved request failed to requeue original cleanup: %+v %v", stored, err)
+			}
+			if err := db.Table("tasks").Where("id=?", j.ID).Update("status", "succeeded").Error; err != nil {
+				t.Fatal(err)
+			}
+			setUnknown(time.Time{}, creationCleanupProofAttempts+1)
+		} else if err == nil || platform.Text(stored["status"]) != "unknown" {
+			t.Fatalf("stale duplicate request bypassed the new hold: %+v %v", stored, err)
+		}
+	}
+	var retained platform.Row
+	if err := db.Table("task_steps").Where("task_id=? AND step_key='delete.native'", cleanup.ID).Take(&retained).Error; err != nil || platform.Text(retained["status"]) != "unknown" || mutations.Load() != 0 {
+		t.Fatalf("admin requeue modified or replayed the prior cleanup mutation: %+v %v", retained, err)
+	}
+}
+
+func TestCreationCleanupWaitVsAdminHold(t *testing.T) {
+	now := time.Date(2026, 11, 5, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		cause   error
+		attempt uint64
+		delay   time.Duration
+	}{
+		{cleanupMissingTerminalProof(), 1, 30 * time.Second},
+		{cleanupMissingTerminalProof(), 4, 4 * time.Minute},
+		{cleanupMissingTerminalProof(), 5, 0},
+		{context.DeadlineExceeded, 99, 15 * time.Minute},
+	} {
+		errorInfo := platform.PublicError(creationCleanupPublicError(tc.cause, tc.attempt, now), true)
+		details := object(errorInfo["details"])
+		if tc.delay == 0 {
+			if details["requires_admin_reconcile"] != true || details["retry_after"] != nil {
+				t.Fatalf("missing terminal proof kept automatic retry after the budget: %+v", errorInfo)
+			}
+		} else if details["requires_admin_reconcile"] != nil || details["retry_after"] != now.Add(tc.delay).Format(time.RFC3339Nano) {
+			t.Fatalf("transient or not-yet-exhausted attempt did not retain bounded retry: %+v", errorInfo)
+		}
 	}
 }

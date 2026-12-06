@@ -151,7 +151,24 @@ export interface User {
   username: string;
 }
 
+export interface FailedDiskQuotaInstance {
+  instance_id: ID;
+  name: string;
+  disk_bytes: Bytes;
+}
+
+export interface DiskQuotaBreakdown {
+  active_bytes: Bytes;
+  available_bytes: Bytes;
+  failed_awaiting_reclaim_bytes: Bytes;
+  instances?: FailedDiskQuotaInstance[];
+  limit_bytes: Bytes;
+  requested_bytes?: Bytes;
+  used_bytes: Bytes;
+}
+
 export interface Limits {
+  disk_quota?: DiskQuotaBreakdown;
   id: ID;
   max_disk_bytes: Bytes;
   max_gpus: number;
@@ -393,8 +410,10 @@ export type ElasticQuoteSpec = Omit<CreateElasticSpec, 'login' | 'name'>;
 export interface ElasticQuote {
   admissible: boolean;
   blocking_reasons: string[];
+  disk_quota?: DiskQuotaBreakdown;
   expires_at: Time;
   initial_window_pt?: Pt;
+  node_disk_capacity?: DiskQuotaBreakdown;
   plan_revision: string;
   policy_versions: PolicyVersions;
   price_details: {
@@ -999,6 +1018,8 @@ export interface CreationCleanup {
   status: 'pending' | 'cleaning' | 'unknown' | 'completed';
   billing_status: 'pending' | 'refunded';
   instance_name: string;
+  task_id?: ID;
+  error?: PublicError;
 }
 
 export interface Task {
