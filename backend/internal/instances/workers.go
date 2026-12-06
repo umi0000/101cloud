@@ -39,6 +39,7 @@ func registerWorkers(a *platform.App) {
 	a.RegisterJob("instance.gpu", runGPU)
 	a.RegisterJob("instance.creation_cleanup", runCreationCleanup)
 	a.AddPoller("failed-creation-cleanup", 15*time.Second, pollFailedCreations)
+	a.AddPoller("instance-state-refresh", time.Minute, pollInstanceStateRefresh)
 	for _, kind := range []string{"instance.create", "instance.start", "instance.stop", "instance.restart", "instance.resize", "instance.delete", "instance.import", "instance.gpu"} {
 		a.RegisterReconciler(kind, runReconcile)
 	}

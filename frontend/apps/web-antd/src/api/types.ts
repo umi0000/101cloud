@@ -735,6 +735,7 @@ export interface Instance {
   active_task_id: ID | null;
   /** Actual selected task status; an active cancelled task remains a safety barrier pending reconciliation. */
   active_task_status?: null | TaskStatus;
+  creation_delivered?: boolean;
   creation_task_id?: ID | null;
   initialization_pending?: boolean;
   login_mode?:
@@ -780,6 +781,12 @@ export interface Instance {
   state_stale: boolean;
   updated_at: Time;
   user_id: ID;
+}
+
+export interface InstanceStateRefresh {
+  observed_state: ObservedState;
+  resolved: boolean;
+  reason?: string;
 }
 
 export interface InstanceNetwork {

@@ -38,6 +38,7 @@ import OsIcon from '#/components/os-icon.vue';
 import StatusTag from '#/components/status-tag.vue';
 import TimeText from '#/components/time-text.vue';
 import { usePolling } from '#/composables/api';
+import { useInstanceStateRefresh } from '#/composables/instance-state-refresh';
 import { enumLabel, instanceState, instanceTaskState } from '#/locales/enums';
 import { describeError } from '#/locales/errors';
 import { useAuthStore } from '#/store/auth';
@@ -51,6 +52,7 @@ import TaskPanel from './components/task-panel.vue';
 
 const route = useRoute();
 const router = useRouter();
+const routeName = route.name;
 const auth = useAuthStore();
 const access = useAccessStore();
 const tasks = useTaskStore();
@@ -60,7 +62,9 @@ const identity = computed(() =>
     : null,
 );
 const id = computed(() =>
-  typeof route.params.id === 'string' ? route.params.id : '',
+  route.name === routeName && typeof route.params.id === 'string'
+    ? route.params.id
+    : '',
 );
 const instance = shallowRef<Instance | null>(null);
 const etag = ref<string | null>(null);
@@ -77,6 +81,7 @@ const loading = ref(false);
 const missing = ref(false);
 let generation = 0;
 let disposed = false;
+let reloading: Promise<void> | null = null;
 const lifecycleEpoch = ref(0);
 const viewKey = computed(
   () => `${identity.value}:${id.value}:${lifecycleEpoch.value}`,
@@ -217,11 +222,10 @@ const enforcement = computed(() => {
     : '额度停机状态待核对，请联系管理员。';
 });
 
-async function reload() {
+async function load() {
   if (
     !identity.value ||
     !id.value ||
-    loading.value ||
     disposed ||
     missing.value
   )
@@ -312,10 +316,38 @@ async function reload() {
     if (current()) loading.value = false;
   }
 }
+function reload() {
+  if (reloading) return reloading;
+  const pending = load().finally(() => {
+    if (reloading === pending) reloading = null;
+  });
+  reloading = pending;
+  return pending;
+}
+
+const {
+  error: refreshStateError,
+  feedback: refreshStateFeedback,
+  pending: refreshingState,
+  run: refreshState,
+} = useInstanceStateRefresh(
+  () =>
+    instance.value?.id === id.value && instance.value.user_id === identity.value
+      ? viewKey.value
+      : null,
+  memberApi.refreshState,
+  async (current) => {
+    // An in-flight read may have started before the state refresh committed.
+    if (reloading) await reloading;
+    if (current()) await reload();
+  },
+);
+
 watch(
   [identity, id],
   () => {
     ++generation;
+    reloading = null;
     instance.value = null;
     etag.value = null;
     policy.value = null;
@@ -582,6 +614,13 @@ async function submit(kind: Intent['kind']) {
               }}</Button
             >
             <Button
+              :aria-busy="refreshingState"
+              :disabled="refreshingState"
+              :loading="refreshingState"
+              @click="refreshState(instance.id)"
+              >刷新状态</Button
+            >
+            <Button
               v-if="instance.capabilities.start"
               type="primary"
               :disabled="busy || !ready"
@@ -638,6 +677,19 @@ async function submit(kind: Intent['kind']) {
           </div>
         </div>
       </Card>
+      <Alert
+        v-if="refreshStateFeedback"
+        class="mb-3"
+        :message="refreshStateFeedback.message"
+        :type="refreshStateFeedback.type"
+        role="status"
+        show-icon
+      />
+      <ErrorFeedback
+        v-if="refreshStateError"
+        class="mb-3"
+        :feedback="refreshStateError"
+      />
       <Alert
         v-if="instance.state_stale"
         class="mb-3"

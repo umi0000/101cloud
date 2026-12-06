@@ -297,10 +297,11 @@ export function instanceTaskState(
   }
 }
 
-/** 已确认未派发且释放预留的创建失败优先；其他实例仍以 stale 为先。 */
+/** 区分首次交付未知和已交付实例的运维结果待核对。 */
 export function instanceState(
   i: Pick<
     Instance,
+    | 'creation_delivered'
     | 'observed_state'
     | 'provisioning_state'
     | 'resource_reservations_released'
@@ -312,6 +313,13 @@ export function instanceState(
     i.resource_reservations_released === true
   )
     return L('创建失败', 'error');
+  if (i.provisioning_state === 'unknown' && i.creation_delivered === true) {
+    const observed = enumLabel('observed', i.observed_state).text;
+    return L(
+      `${observed}${i.state_stale ? '（上次观测）' : ''} · 操作待核对`,
+      'warning',
+    );
+  }
   if (i.state_stale) return L('状态未知', 'warning');
   switch (i.provisioning_state) {
     case 'creating':

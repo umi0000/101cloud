@@ -1,6 +1,6 @@
 import type { App, Slots } from 'vue';
 
-import { createApp, h, nextTick, ref, shallowRef } from 'vue';
+import { createApp, h, nextTick, reactive, ref, shallowRef } from 'vue';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -9,7 +9,9 @@ import Detail from './detail.vue';
 
 const runtime = vi.hoisted(() => ({
   instance: {} as Record<string, any>,
+  route: { name: 'AdminInstanceDetail', params: { id: '42' } },
   get: vi.fn(),
+  refreshState: vi.fn(),
   remove: vi.fn(),
   replace: vi.fn(),
   poll: undefined as undefined | (() => Promise<void>),
@@ -17,12 +19,13 @@ const runtime = vi.hoisted(() => ({
   confirmation: {} as Record<string, any>,
 }));
 vi.mock('vue-router', () => ({
-  useRoute: () => ({ params: { id: '42' } }),
+  useRoute: () => runtime.route,
   useRouter: () => ({ replace: runtime.replace }),
 }));
 vi.mock('#/api/backend', () => ({
   instancesApi: {
     get: runtime.get,
+    refreshState: runtime.refreshState,
     delete: runtime.remove,
     network: async () => ({ data: [] }),
   },
@@ -180,6 +183,7 @@ async function openDelete() {
 beforeEach(() => {
   vi.clearAllMocks();
   runtime.done = undefined;
+  runtime.route = reactive({ name: 'AdminInstanceDetail', params: { id: '42' } });
   runtime.instance = {
     id: '42',
     name: 'exact-name',
@@ -199,6 +203,69 @@ beforeEach(() => {
 afterEach(() => {
   app?.unmount();
   root?.remove();
+});
+
+describe('admin instance state refresh', () => {
+  it('can probe an unresolved delivered instance without unlocking blocked operations', async () => {
+    Object.assign(runtime.instance, {
+      capabilities: { console: false, start: true },
+      creation_delivered: true,
+      provisioning_state: 'unknown',
+      state_stale: true,
+    });
+    const pending = Promise.withResolvers<unknown>();
+    runtime.refreshState.mockReturnValueOnce(pending.promise);
+    await mount();
+    const refresh = [...root.querySelectorAll<HTMLButtonElement>('button')].find(
+      (button) => button.textContent?.trim() === '刷新状态',
+    )!;
+    expect(root.textContent).toContain('已停止（上次观测） · 操作待核对');
+    expect(root.textContent).not.toContain('交付结果未知');
+    refresh.click();
+    refresh.click();
+    await flush();
+    expect(refresh.disabled).toBe(true);
+    expect(runtime.refreshState).toHaveBeenCalledExactlyOnceWith(
+      '42',
+      expect.any(String),
+    );
+
+    runtime.instance.state_stale = false;
+    pending.resolve({
+      data: {
+        observed_state: 'stopped',
+        resolved: false,
+        reason: '仍有实例操作需要完成或核对。',
+      },
+    });
+    await flush();
+    expect(refresh.disabled).toBe(false);
+    expect(root.querySelector('[role="status"]')?.textContent).toBe(
+      '最近记录状态：已停止。仍有实例操作需要完成或核对。',
+    );
+    expect(root.textContent).toContain('已停止 · 操作待核对');
+    expect(
+      [...root.querySelectorAll<HTMLButtonElement>('button')].find(
+        (button) => button.textContent === '启动',
+      )?.disabled,
+    ).toBe(true);
+  });
+
+  it('does not reload or navigate after the administrator leaves the instance', async () => {
+    const pending = Promise.withResolvers<unknown>();
+    runtime.refreshState.mockReturnValueOnce(pending.promise);
+    await mount();
+    [...root.querySelectorAll<HTMLButtonElement>('button')]
+      .find((button) => button.textContent?.trim() === '刷新状态')!
+      .click();
+    runtime.route.name = 'AdminInstances';
+    runtime.get.mockClear();
+    pending.resolve({ data: { observed_state: 'stopped', resolved: true } });
+    await flush();
+    expect(runtime.get).not.toHaveBeenCalled();
+    expect(runtime.replace).not.toHaveBeenCalled();
+    expect(root.querySelector('[role="status"]')).toBeNull();
+  });
 });
 
 describe('admin instance cleanup deletion', () => {

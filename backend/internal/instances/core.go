@@ -173,6 +173,7 @@ func instanceDTO(a *platform.App, r platform.Row) platform.Row {
 		out["creation_failure_task_id"] = platform.Text(r["creation_failure_task_id"])
 		out["creation_cleanup_state"] = platform.Text(r["creation_cleanup_state"])
 	}
+	out["creation_delivered"] = platform.Bool(object(r["incus_config_snapshot"])["creation_delivered"])
 	out["resource_reservations_released"] = platform.Text(r["provisioning_state"]) == "failed" && platform.Bool(object(r["incus_config_snapshot"])["creation_reservations_released"])
 	out["name"] = platform.Text(r["logical_name"])
 	out["instance_type"] = platform.Text(r["image_type"])
@@ -226,6 +227,7 @@ func Register(a *platform.App, user, admin *gin.RouterGroup) {
 			platform.SetETag(c, r)
 			return instanceView(c, a, r)
 		}))
+		g.POST("/instances/:id/refresh-state", platform.Handle(func(c *gin.Context) (any, error) { return refreshStateHTTP(c, a) }))
 		g.GET("/instances/:id/resize-limits", platform.Handle(func(c *gin.Context) (any, error) {
 			return resizeLimits(c, a)
 		}))
@@ -737,6 +739,9 @@ func instanceView(c *gin.Context, a *platform.App, r platform.Row) (platform.Row
 	}
 	out["creation_task_id"] = nil
 	if len(creationTasks) > 0 {
+		if platform.Text(creationTasks[0]["status"]) == "succeeded" {
+			out["creation_delivered"] = true
+		}
 		out["creation_task_id"] = strconv.FormatUint(platform.Uint(creationTasks[0]["id"]), 10)
 		progress, err := creationProgress(platform.DB(c, a), creationTasks[0])
 		if err != nil {

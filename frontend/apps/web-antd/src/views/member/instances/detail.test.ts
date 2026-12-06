@@ -9,6 +9,7 @@ const runtime = vi.hoisted(() => ({
   access: { loginExpired: false },
   route: { params: { id: '10' }, query: {} as Record<string, string> },
   instance: vi.fn(),
+  refreshState: vi.fn(),
   network: vi.fn(),
   gpuAllocations: vi.fn(),
   gpuPolicy: vi.fn(),
@@ -34,6 +35,7 @@ vi.mock('#/api/backend', () => ({
   memberConsoleApi: {},
   memberApi: {
     instance: runtime.instance,
+    refreshState: runtime.refreshState,
     network: runtime.network,
     gpuAllocations: runtime.gpuAllocations,
     gpuPolicy: runtime.gpuPolicy,
@@ -234,6 +236,83 @@ beforeEach(() => {
 afterEach(() => {
   app?.unmount();
   root?.remove();
+});
+
+describe('member instance state refresh', () => {
+  it('reloads fresh details after an older detail fetch already in flight', async () => {
+    const value = { ...sample(), provisioning_state: 'unknown' as const };
+    runtime.instance.mockResolvedValue({ data: value, etag: '"1"' });
+    runtime.refreshState.mockResolvedValueOnce({
+      data: { observed_state: 'running', resolved: true },
+    });
+    mount();
+    await flush();
+    const old = Promise.withResolvers<unknown>();
+    runtime.instance.mockReturnValueOnce(old.promise);
+    button('刷新').click();
+    button('刷新状态').click();
+    await flush();
+    expect(button('停止').disabled).toBe(true);
+    expect(button('刷新状态').disabled).toBe(true);
+
+    runtime.instance.mockResolvedValue({ data: sample(), etag: '"2"' });
+    old.resolve({ data: value, etag: '"1"' });
+    await flush();
+    expect(button('停止').disabled).toBe(false);
+    expect(root.querySelector('[role="status"]')?.textContent).toBe(
+      '状态已刷新。观测状态：运行中。',
+    );
+  });
+
+  it('reports a rejected refresh without lifting lifecycle restrictions', async () => {
+    runtime.instance.mockResolvedValue({
+      data: {
+        ...sample(),
+        creation_delivered: true,
+        provisioning_state: 'unknown',
+      },
+      etag: '"1"',
+    });
+    runtime.refreshState.mockRejectedValueOnce(new Error('offline'));
+    mount();
+    await flush();
+    button('刷新状态').click();
+    await flush();
+    expect(root.querySelector('[role="alert"]')?.textContent).toBe('error');
+    expect(root.querySelector('[role="status"]')).toBeNull();
+    expect(button('刷新状态').disabled).toBe(false);
+    expect(button('停止').disabled).toBe(true);
+  });
+
+  it.each(['account', 'instance'] as const)(
+    'ignores a late state refresh result after the %s changes',
+    async (change) => {
+      const pending = Promise.withResolvers<unknown>();
+      runtime.refreshState.mockReturnValueOnce(pending.promise);
+      mount();
+      await flush();
+      button('刷新状态').click();
+      expect(runtime.refreshState).toHaveBeenCalledExactlyOnceWith(
+        '10',
+        expect.any(String),
+      );
+      runtime.instance.mockResolvedValue({
+        data: change === 'account' ? sample('10', '3') : sample('11'),
+        etag: '"2"',
+      });
+      if (change === 'account') runtime.auth.me.user.id = '3';
+      else runtime.route.params.id = '11';
+      await flush();
+      runtime.instance.mockClear();
+      pending.resolve({
+        data: { observed_state: 'stopped', resolved: false, reason: '旧请求结果' },
+      });
+      await flush();
+      expect(root.textContent).not.toContain('旧请求结果');
+      expect(button('刷新状态').disabled).toBe(false);
+      expect(runtime.instance).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe('member instance detail transitions', () => {

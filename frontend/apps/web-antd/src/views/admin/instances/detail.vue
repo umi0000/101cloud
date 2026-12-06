@@ -2,7 +2,14 @@
 import type { PowerMode } from '#/api/backend';
 import type { Instance, InstanceNetwork, Plan } from '#/api/types';
 
-import { computed, onMounted, ref, shallowRef, watch } from 'vue';
+import {
+  computed,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  shallowRef,
+  watch,
+} from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 
 import { Page } from '@vben/common-ui';
@@ -48,6 +55,7 @@ import {
   usePolling,
   useResource,
 } from '#/composables/api';
+import { useInstanceStateRefresh } from '#/composables/instance-state-refresh';
 import { enumLabel, instanceState, instanceTaskState } from '#/locales/enums';
 import { describeError, describeTaskError } from '#/locales/errors';
 import { useTaskStore } from '#/store/tasks';
@@ -65,25 +73,32 @@ import TaskPanel from './components/task-panel.vue';
 const route = useRoute();
 const router = useRouter();
 const id = route.params.id as string;
+const routeName = route.name;
+let disposed = false;
+let reloading: Promise<void> | null = null;
+const currentRoute = () =>
+  !disposed && route.name === routeName && route.params.id === id;
+onBeforeUnmount(() => {
+  disposed = true;
+});
 
 const inst = useResource(() => instancesApi.get(id));
 const network = shallowRef<InstanceNetwork[]>([]);
 const notFound = ref(false);
 
-async function loadNetwork() {
-  network.value = (await instancesApi.network(id)).data;
-}
-
-async function reload() {
+async function load() {
+  if (!currentRoute()) return;
   try {
     await inst.reload();
   } catch (error) {
+    if (!currentRoute()) return;
     if (error instanceof ApiError && error.status === 404 && inst.data.value) {
       await router.replace('/admin/instances');
       return;
     }
     throw error;
   }
+  if (!currentRoute()) return;
   if (
     inst.data.value?.desired_state === 'deleted' &&
     !inst.data.value.active_task_id
@@ -91,7 +106,22 @@ async function reload() {
     await router.replace('/admin/instances');
     return;
   }
-  await loadNetwork();
+  const { data } = await instancesApi.network(id);
+  if (currentRoute()) network.value = data;
+}
+
+function reload(current = currentRoute) {
+  // Reload requests can follow a mutation, so don't reuse an older read.
+  const pending = (reloading
+    ? reloading.catch(() => {}).then(() => {
+        if (current()) return load();
+      })
+    : load()
+  ).finally(() => {
+    if (reloading === pending) reloading = null;
+  });
+  reloading = pending;
+  return pending;
 }
 
 async function initial() {
@@ -105,7 +135,17 @@ async function initial() {
 }
 onMounted(initial);
 
-const i = computed(() => inst.data.value);
+const i = computed(() => (currentRoute() ? inst.data.value : null));
+const {
+  error: refreshStateError,
+  feedback: refreshStateFeedback,
+  pending: refreshingState,
+  run: refreshState,
+} = useInstanceStateRefresh(
+  () => currentRoute() && i.value?.id === id ? id : null,
+  instancesApi.refreshState,
+  reload,
+);
 const failedTasks = useResource(() =>
   i.value?.provisioning_state === 'failed'
     ? opsApi.tasks({ instance_id: id, limit: 1, status: 'failed' })
@@ -432,6 +472,14 @@ function resourcesText(x: Instance) {
             >
               {{ i.instance_type === 'virtual-machine' ? '控制台' : '终端' }}
             </Button>
+            <Button
+              :aria-busy="refreshingState"
+              :disabled="refreshingState"
+              :loading="refreshingState"
+              @click="refreshState(i.id)"
+            >
+              刷新状态
+            </Button>
             <span
               v-if="
                 i.provisioning_state === 'failed' &&
@@ -442,7 +490,7 @@ function resourcesText(x: Instance) {
               创建失败，请查看任务原因
             </span>
             <span v-else-if="i.state_stale" class="text-sm text-orange-500"
-              >状态未知，等待同步</span
+              >状态观测已过期，等待同步</span
             >
             <template v-else>
               <Button
@@ -481,6 +529,19 @@ function resourcesText(x: Instance) {
           </Space>
         </div>
       </Card>
+      <Alert
+        v-if="refreshStateFeedback"
+        class="mb-3"
+        :message="refreshStateFeedback.message"
+        :type="refreshStateFeedback.type"
+        role="status"
+        show-icon
+      />
+      <ErrorFeedback
+        v-if="refreshStateError"
+        class="mb-3"
+        :feedback="refreshStateError"
+      />
       <Alert
         v-if="taskState"
         class="mb-3"

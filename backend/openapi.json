@@ -2426,6 +2426,23 @@
         }
       }
     },
+    "/admin/instances/{id}/refresh-state": {
+      "post": {
+        "operationId": "post_admin_instances_id_refresh_state",
+        "tags": ["admin"],
+        "description": "Administrator-only node observation and consistency check. Does not replay tasks or mutate Incus.",
+        "parameters": [
+          {"$ref": "#/paths/~1instances~1{id}/delete/parameters/0"},
+          {"$ref": "#/paths/~1instances~1{id}/delete/parameters/1"},
+          {"$ref": "#/paths/~1instances~1{id}/delete/parameters/2"}
+        ],
+        "requestBody": {"$ref": "#/paths/~1instances~1{id}~1refresh-state/post/requestBody"},
+        "responses": {
+          "200": {"$ref": "#/paths/~1instances~1{id}~1refresh-state/post/responses/200"},
+          "default": {"$ref": "#/components/responses/ApiError"}
+        }
+      }
+    },
     "/admin/instances/{id}/gpu-policy": {
       "get": {
         "operationId": "get_admin_instances_id_gpu_policy",
@@ -7106,6 +7123,23 @@
               }
             }
           }
+        }
+      }
+    },
+    "/instances/{id}/refresh-state": {
+      "post": {
+        "operationId": "post_instances_id_refresh_state",
+        "tags": ["instances"],
+        "description": "Owner-only node observation and consistency check. A resolved result means no provisioning restriction remains; it is not a verdict on any historical task.",
+        "parameters": [
+          {"$ref": "#/paths/~1instances~1{id}/delete/parameters/0"},
+          {"$ref": "#/paths/~1instances~1{id}/delete/parameters/1"},
+          {"$ref": "#/paths/~1instances~1{id}/delete/parameters/2"}
+        ],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false}}}},
+        "responses": {
+          "200": {"description": "Current observation and consistency result", "content": {"application/json": {"schema": {"type": "object", "required": ["data"], "properties": {"data": {"type": "object", "required": ["observed_state", "resolved"], "properties": {"observed_state": {"type": "string"}, "resolved": {"type": "boolean"}, "reason": {"type": "string"}}}}}}}},
+          "default": {"$ref": "#/components/responses/ApiError"}
         }
       }
     },
@@ -13213,6 +13247,7 @@
         "type": "object",
         "properties": {
           "plan_snapshot": {"type":["object","null"],"description":"Frozen elastic admission baseline and override bounds used for resize; custom is null.","properties":{"revision":{"type":"string"},"vcpus":{"type":"integer","minimum":1},"memory_bytes":{"type":"string"},"disk_bytes":{"type":"string"},"allowed_overrides":{"type":"object"}},"required":["revision","vcpus","memory_bytes","disk_bytes","allowed_overrides"],"additionalProperties":false},
+          "creation_delivered": {"type": "boolean", "description": "The original creation was delivered; subsequent uncertain operations do not undo delivery."},
           "resource_reservations_released": {
             "type": "boolean",
             "description": "Only a failed, proven never-dispatched creation with completed atomic reservation release reports true."

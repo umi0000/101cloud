@@ -38,6 +38,7 @@ import type {
   InitTemplateInput,
   Instance,
   InstanceNetwork,
+  InstanceStateRefresh,
   IPAddress,
   LatestMetrics,
   LedgerEntry,
@@ -161,6 +162,12 @@ export const memberApi = {
     put<GPUPolicy>(`/instances/${id}/gpu-policy`, body, w),
   latest: (id: ID) => detail<LatestMetrics>(`/instances/${id}/metrics/latest`),
   history: (id: ID, q: Query) => api.get<MetricsHistory>(`/instances/${id}/metrics/history`, { params: clean(q) }),
+  refreshState: (id: ID, key: string) =>
+    post<InstanceStateRefresh>(
+      `/instances/${encodeURIComponent(id)}/refresh-state`,
+      {},
+      { key },
+    ),
   rename: (id: ID, name: string, w: Write) => patch<Instance>(`/instances/${id}`, { name }, w),
   power: (id: ID, action: 'restart' | 'start' | 'stop', body: { mode?: 'graceful' }, w: Write) =>
     post<TaskAccepted>(`/instances/${id}/${action}`, body, w),
@@ -429,6 +436,12 @@ export const instancesApi = {
     },
     w: Write,
   ) => post<TaskAccepted>(ai(id, '/gpu-rebindings'), body, w),
+  refreshState: (id: ID, key: string) =>
+    post<InstanceStateRefresh>(
+      ai(encodeURIComponent(id), '/refresh-state'),
+      {},
+      { key },
+    ),
   rename: (id: ID, name: string, w: Write) =>
     patch<Instance>(ai(id), { name }, w),
   resize: (

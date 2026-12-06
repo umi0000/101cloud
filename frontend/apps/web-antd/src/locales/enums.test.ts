@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { instanceTaskState } from './enums';
+import { instanceState, instanceTaskState } from './enums';
 
 describe('instance active task presentation', () => {
   it('treats cancelled as stopped orchestration with an external reconciliation barrier', () => {
@@ -46,6 +46,22 @@ describe('instance active task presentation', () => {
       expect(
         instanceTaskState({ active_task_id: null, active_task_status: status }),
       ).toBeUndefined();
+    },
+  );
+});
+
+describe('instance provisioning presentation', () => {
+  it.each([false, undefined])(
+    'does not imply delivery when creation_delivered is %s',
+    (delivered) => {
+      expect(
+        instanceState({
+          creation_delivered: delivered,
+          observed_state: 'running',
+          provisioning_state: 'unknown',
+          state_stale: false,
+        }).text,
+      ).toBe('交付结果未知');
     },
   );
 });
