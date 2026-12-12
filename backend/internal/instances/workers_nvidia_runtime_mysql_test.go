@@ -204,7 +204,15 @@ func TestMySQLNvidiaRuntimeCreationFrozenCapability(t *testing.T) {
 			}
 			n.mu.Lock()
 			creates, starts, observed, probes := n.creates, n.starts, n.observed, n.probes
+			cfg := object(n.created["config"])
 			n.mu.Unlock()
+			if tc.imageType == "container" {
+				if cfg["security.nesting"] != "true" || cfg["security.privileged"] != "false" {
+					t.Fatal("expected nesting enabled on an unprivileged container")
+				}
+			} else if _, present := cfg["security.nesting"]; present {
+				t.Fatal("VM creation must omit security.nesting")
+			}
 			if creates != 1 || starts != 1 || !observed {
 				t.Fatalf("native create/observe/start flow missing: creates=%d starts=%d observed=%t", creates, starts, observed)
 			}

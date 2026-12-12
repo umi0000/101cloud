@@ -657,6 +657,7 @@ func workerCreateBody(ctx context.Context, a *platform.App, r platform.Row) (pla
 	}
 	if platform.Text(r["image_type"]) == "container" {
 		cfg["security.privileged"] = "false"
+		cfg["security.nesting"] = "true"
 	}
 	var allocations int64
 	if err = a.DB.WithContext(ctx).Table("gpu_allocations").Where("instance_id = ? AND active_slot = 1", r["id"]).Count(&allocations).Error; err != nil {
