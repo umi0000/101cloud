@@ -176,6 +176,9 @@ func instanceDTO(a *platform.App, r platform.Row) platform.Row {
 	out["creation_delivered"] = platform.Bool(object(r["incus_config_snapshot"])["creation_delivered"])
 	out["resource_reservations_released"] = platform.Text(r["provisioning_state"]) == "failed" && platform.Bool(object(r["incus_config_snapshot"])["creation_reservations_released"])
 	out["name"] = platform.Text(r["logical_name"])
+	if name := platform.Text(r["incus_name"]); name != "" {
+		out["incus_name"] = name
+	}
 	out["instance_type"] = platform.Text(r["image_type"])
 	out["plan_id"] = nil
 	if r["instance_plan_id"] != nil {
@@ -205,7 +208,11 @@ func Register(a *platform.App, user, admin *gin.RouterGroup) {
 	registerGPU(a, user, admin)
 	for _, g := range []*gin.RouterGroup{user, admin} {
 		g.GET("/instances", platform.Handle(func(c *gin.Context) (any, error) {
-			q := instanceImageQuery(platform.DB(c, a)).Select("id,user_id,node_id,logical_name,product_type,billing_mode,image_type,image_id,instance_plan_id,plan_snapshot,policy_versions,vcpus,memory_bytes,disk_bytes,desired_state,observed_state,provisioning_state,observed_at,allowed_user_actions,incus_config_snapshot,revision,created_at,updated_at,image_os_name,image_os_release").Where("deleted_at IS NULL AND creation_failed_at IS NULL")
+			fields := "id,user_id,node_id,logical_name,product_type,billing_mode,image_type,image_id,instance_plan_id,plan_snapshot,policy_versions,vcpus,memory_bytes,disk_bytes,desired_state,observed_state,provisioning_state,observed_at,allowed_user_actions,incus_config_snapshot,revision,created_at,updated_at,image_os_name,image_os_release"
+			if c.GetBool("admin") {
+				fields += ",incus_name"
+			}
+			q := instanceImageQuery(platform.DB(c, a)).Select(fields).Where("deleted_at IS NULL AND creation_failed_at IS NULL")
 			if !c.GetBool("admin") {
 				q = q.Where("user_id=?", platform.Current(c).ID)
 			}

@@ -13259,6 +13259,10 @@
           "name": {
             "type": "string"
           },
+          "incus_name": {
+            "type": "string",
+            "description": "Stored Incus instance name, separate from the editable display name. Returned in instance details and administrator lists when available; omitted from member lists."
+          },
           "product_type": {
             "type": "string",
             "enum": [
