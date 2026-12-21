@@ -584,9 +584,11 @@ POST /admin/users必填credit_policy_version_id，选择用户独立共享钱包
 
 7. 先受控验证一个实例的创建、登录、停止、磁盘保留、GPU观测和控制台，再开放给成员。
 
-客机 SSH 初始化脚本见项目根目录 [`init-openssh.sh`](../init-openssh.sh)。支持 Ubuntu/Debian（`openssh-server`）和 Arch Linux（`openssh`），以 root 执行；管理员可将脚本登记为 `cloud_init` 阶段模板并绑定套餐，先等待 cloud-init 再安装和配置 SSH。这是独立、显式的管理员脚本阶段，不属于平台基础 cloud-init 网络和 root 密码配置。后端不自动安装 OpenSSH、不自动登记/绑定模板、不改防火墙。脚本不设置 root 密码；新建实例不再写 SSH 登录模式文件，脚本按已有默认密码模式处理。历史模式文件和已发布模板保持原样。默认确保 IPv4 TCP 22 监听；原有 Allow/Deny、来源 Match 和 PAM 策略保留，仍需在目标镜像验收登录。不要把明文密码写进模板或初始化参数。
+客机 SSH 初始化脚本见 [`config/init-openssh.sh`](../config/init-openssh.sh)。支持 Ubuntu/Debian、Arch Linux 和 Fedora，以 root 执行；管理员可将脚本登记为 `cloud_init` 阶段模板并绑定套餐，先等待 cloud-init 再安装和配置 SSH。这是独立、显式的管理员脚本阶段，不属于平台基础 cloud-init 网络和 root 密码配置。后端不自动安装 OpenSSH、不自动登记/绑定模板、不改防火墙。脚本不设置 root 密码；新建实例不再写 SSH 登录模式文件，脚本按已有默认密码模式处理。历史模式文件和已发布模板保持原样。默认确保 IPv4 TCP 22 监听；原有 Allow/Deny、来源 Match 和 PAM 策略保留，仍需在目标镜像验收登录。不要把明文密码写进模板或初始化参数。
 
-脚本支持 systemd，以及 Debian/Ubuntu 的 SysV；Ubuntu 存在 `ssh.socket` 时切换为 SSH 服务直接监听。改动前备份到 `/etc/ssh/101cloud-backup.*/sshd_config`，用 `sshd -t` 和 root 上下文的 `sshd -T` 检查配置；生效后失败会尝试恢复配置并重启服务，但不会卸载软件包或还原所有服务启用状态。重复执行不会叠加平台配置块。需能访问软件源；Arch 使用现有同步数据库执行 `pacman -S --needed`，不单独刷新数据库或隐式全系统升级。
+脚本支持 systemd，以及 Debian/Ubuntu 的 SysV；Ubuntu 存在 `ssh.socket` 时切换为 SSH 服务直接监听。改动前备份到 `/etc/ssh/101cloud-backup.*/sshd_config`，用 `sshd -t` 和 root 上下文的 `sshd -T` 检查配置；生效后失败会尝试恢复配置并重启服务，但不会卸载软件包或还原所有服务启用状态。重复执行不会叠加平台配置块。需能访问软件源。
+
+Arch 使用镜像现有软件源，不自动换源。未安装 OpenSSH 时，脚本使用 `pacman -Syu --needed --noconfirm openssh`，在同一个事务中升级客机系统并安装 OpenSSH，避免只升级部分依赖；已安装时不触发系统升级。用于初始化模板时，应为首次升级预留足够的执行时间。脚本会先创建 OpenCL ICD 目录，再写入 NVIDIA ICD 文件。
 
 Fedora 使用 `dnf install -y openssh-server` 和 systemd 的 `sshd.service`；需要提供 dnf、可用软件源及正在运行的 systemd，不支持通过该路径配置 rpm-ostree 原子系统。脚本不修改防火墙或 SELinux 策略。
 

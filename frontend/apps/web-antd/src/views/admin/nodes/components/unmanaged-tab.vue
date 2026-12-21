@@ -24,7 +24,7 @@ onMounted(() => list.load());
 watch(() => props.epoch, () => list.load());
 
 const columns = [
-  { key: 'name', title: 'Incus 名称' },
+  { key: 'name', title: '内部名称' },
   { key: 'type', title: '类型', width: 80 },
   { dataIndex: 'architecture', title: '架构', width: 100 },
   { dataIndex: 'observed_state', title: '实际状态', width: 100 },

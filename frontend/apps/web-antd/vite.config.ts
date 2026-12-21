@@ -10,6 +10,10 @@ export default defineConfig(async (config) => {
       nitroMock: false,
     },
     vite: {
+      build: {
+        // Override the shared ES2015 target: the app uses BigInt and noVNC uses top-level await.
+        target: 'baseline-widely-available',
+      },
       server: {
         // Loopback only: the dev backend accepts Origin http://localhost:5555 and plain-http cookies.
         host: 'localhost',

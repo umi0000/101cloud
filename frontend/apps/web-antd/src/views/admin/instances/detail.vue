@@ -585,6 +585,9 @@ function resourcesText(x: Instance) {
                 <DescriptionsItem label="ID"
                   ><span class="font-mono">{{ i.id }}</span></DescriptionsItem
                 >
+                <DescriptionsItem label="内部名称">
+                  <span class="break-all font-mono">{{ i.incus_name || '—' }}</span>
+                </DescriptionsItem>
                 <DescriptionsItem label="规格"
                   ><span class="font-mono">{{
                     resourcesText(i)

@@ -764,6 +764,7 @@ export interface Instance {
   image_id: ID;
   image_os_name: string;
   image_os_release: string;
+  incus_name?: string;
   instance_type: InstanceType;
   name: string;
   node_id: ID;

@@ -33,6 +33,18 @@ const routes: RouteRecordRaw[] = [
     path: '/admin/users',
   },
   {
+    component: () => import('#/views/admin/users/batch-limits.vue'),
+    meta: {
+      ...admin,
+      activePath: '/admin/users',
+      hideInMenu: true,
+      keepAlive: false,
+      title: '批量编辑配额',
+    },
+    name: 'AdminUserBatchLimits',
+    path: '/admin/users/batch-limits',
+  },
+  {
     component: () => import('#/views/admin/users/detail.vue'),
     meta: {
       ...admin,

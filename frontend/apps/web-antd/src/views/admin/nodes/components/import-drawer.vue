@@ -331,7 +331,7 @@ async function submit() {
         type="info"
       />
       <Descriptions bordered class="mb-3" :column="2" size="small">
-        <DescriptionsItem label="Incus 名称"><span class="font-mono">{{ item.incus_name }}</span></DescriptionsItem>
+        <DescriptionsItem label="内部名称"><span class="font-mono">{{ item.incus_name }}</span></DescriptionsItem>
         <DescriptionsItem label="项目"><span class="font-mono">{{ item.project_name }}</span></DescriptionsItem>
         <DescriptionsItem label="Incus UUID" :span="2"><span class="font-mono text-xs">{{ item.incus_uuid }}</span></DescriptionsItem>
         <DescriptionsItem label="类型">{{ enumLabel('instanceType', item.instance_type).text }}</DescriptionsItem>

@@ -240,6 +240,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 ./build.sh
 
 脚本从任意工作目录调用均可，执行 `pnpm --dir apps/web-antd exec vite build --mode production`（不要求 Corepack），通过 CLI 输出目录在临时目录生成全新 bundle，校验真实 `index.html` 与 `_app.config.js` 后替换 `backend/internal/webui/dist/` 并编入 Go 二进制。生成资源不提交版本库，无 placeholder 或磁盘静态资源回退；Vite 本地开发配置不变。默认输出 `backend/bin/101cloud-backend`，额外 Go 构建参数可传给脚本，例如 `./build.sh -o /tmp/101cloud-backend`。
 
+生产前端采用 Vite 8 的默认浏览器基线：Chrome / Edge 111+、Firefox 114+、Safari / iOS Safari 16.4+。请使用受支持的浏览器访问面板。
 首次检出后需先 `./build.sh --frontend-only` 准备嵌入资源，才能在 backend 运行 `go test ./...` 或直接 `go build`。详见 [后端部署说明](../backend/README.md)。
 
 内嵌方式本地验收：统一原生/Linux amd64构建成功，仓库外只带二进制/配置/密钥启动真实后端，浏览器登录页可用且深链接正确回到鉴权流程；366个真实前端资源HTTP内容一致。SPA、静态资源404、API JSON404/405、HEAD和缓存回归及全量真实MySQL后端race/vet通过。线上仍使用原独立静态资源入口，尚未切换。

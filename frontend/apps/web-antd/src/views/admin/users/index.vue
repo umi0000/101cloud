@@ -29,6 +29,23 @@ type UserFilters = { role?: Role; status?: UserStatus; username?: string };
 const filters = ref<UserFilters>({});
 const usernameInput = ref('');
 const list = useCursorList<User, UserFilters>(usersApi.list, filters);
+const selected = ref<string[]>([]);
+const rowSelection = computed(() => ({
+  getCheckboxProps: (user: User) => ({
+    'aria-label': `选择用户 ${user.username}`,
+    disabled: list.loading.value || user.status === 'deleted',
+  }),
+  onChange: (keys: (number | string)[]) => {
+    selected.value = keys.map(String);
+  },
+  selectedRowKeys: selected.value,
+}));
+watch([list.page, filters], () => { selected.value = []; }, { deep: true, flush: 'sync' });
+
+function editSelectedLimits() {
+  if (list.loading.value || selected.value.length === 0) return;
+  void router.push({ name: 'AdminUserBatchLimits', query: { ids: selected.value } });
+}
 
 const statusOptions = (['active', 'disabled', 'deleted'] as const).map((value) => ({
   label: enumLabel('userStatus', value).text,
@@ -43,6 +60,7 @@ function applyUsername() {
 
 watch(list.items, (items) => {
   for (const u of items) cache.put(u.id, u.username);
+  selected.value = selected.value.filter((id) => items.some((u) => u.id === id && u.status !== 'deleted'));
 });
 
 const columns = [
@@ -155,6 +173,9 @@ onMounted(() => list.load());
           />
         </Space>
         <Space wrap>
+          <Button :disabled="list.loading.value || !selected.length" @click="editSelectedLimits">
+            批量编辑配额<span v-if="selected.length">（{{ selected.length }}）</span>
+          </Button>
           <Button @click="registrationOpen = true">注册设置</Button>
           <Button type="primary" @click="openCreate">创建用户</Button>
         </Space>
@@ -164,6 +185,7 @@ onMounted(() => list.load());
         :data-source="list.items.value"
         :loading="list.loading.value"
         :pagination="false"
+        :row-selection="rowSelection"
         row-key="id"
         size="small"
       >

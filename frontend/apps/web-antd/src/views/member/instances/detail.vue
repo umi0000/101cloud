@@ -784,6 +784,8 @@ async function submit(kind: Intent['kind']) {
           <div class="overview-grid">
             <Card title="基本信息" size="small">
               <dl class="detail-fields">
+                <dt>内部名称</dt>
+                <dd class="font-mono">{{ instance.incus_name || '—' }}</dd>
                 <dt>来源镜像系统</dt>
                 <dd>
                   {{ instance.image_os_name || '未知' }}

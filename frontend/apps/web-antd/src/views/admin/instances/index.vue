@@ -163,6 +163,7 @@ usePolling(
 
 const columns = [
   { key: 'name', title: '名称' },
+  { key: 'incus_name', title: '内部名称' },
   { key: 'state', title: '状态' },
   { key: 'type', title: '类型' },
   { key: 'resources', title: '规格' },
@@ -381,6 +382,9 @@ onMounted(() => {
             <RouterLink :to="`/admin/instances/${record.id}`">{{
               record.name
             }}</RouterLink>
+          </template>
+          <template v-else-if="column.key === 'incus_name'">
+            <span class="font-mono">{{ record.incus_name || '—' }}</span>
           </template>
           <template v-else-if="column.key === 'state'">
             <Space :size="4" wrap>
