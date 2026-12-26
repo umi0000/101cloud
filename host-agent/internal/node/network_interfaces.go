@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-const maxNetworkRouteOutputBytes = 1 << 20
+const maxIPOutputBytes = 1 << 20
 
 // collectNetworkInterfaces inventories all interface kinds, including interfaces
 // that are down or have no addresses. Route failures never discard this inventory.
@@ -74,8 +74,25 @@ func collectNetworkInterfaces(ctx context.Context) ([]NetworkInterface, []string
 	if runtime.GOOS != "linux" {
 		return result, append(collectionErrors, "default route collection is supported only on Linux")
 	}
-	collectionErrors = append(collectionErrors, collectInterfaceDefaultRoutes(ctx, result, queryIPRoutes)...)
-	return result, collectionErrors
+	return result, append(collectionErrors, collectLinuxInterfaceDetails(ctx, result)...)
+}
+
+func collectLinuxInterfaceDetails(ctx context.Context, interfaces []NetworkInterface) []string {
+	// Run the optional link query alongside routes, not at the expense of
+	// the remaining DNS budget. Only merge a complete, successful response.
+	var linkData []byte
+	var linksDone sync.WaitGroup
+	linksDone.Add(1)
+	go func() {
+		defer linksDone.Done()
+		linkData, _ = queryIP(ctx, "link", "-j", "-d", "link", "show")
+	}()
+	routeErrors := collectInterfaceDefaultRoutes(ctx, interfaces, queryIPRoutes)
+	linksDone.Wait()
+	if linkData != nil {
+		applyMacvlanLinks(interfaces, linkData)
+	}
+	return routeErrors
 }
 
 func networkAddress(value string) (NetworkAddress, error) {
@@ -143,58 +160,62 @@ func collectInterfaceDefaultRoutes(ctx context.Context, interfaces []NetworkInte
 // ip's numeric output avoids depending on host-specific rt_tables names. Its
 // JSON omits the main table, zero metric and weight-one nexthop defaults.
 func queryIPRoutes(ctx context.Context, family string) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	flag := "-4"
 	if family == "ipv6" {
 		flag = "-6"
 	} else if family != "ipv4" {
 		return nil, fmt.Errorf("unsupported route family %q", family)
 	}
+	return queryIP(ctx, "route", "-j", "-N", flag, "route", "show", "table", "all")
+}
+
+func queryIP(ctx context.Context, operation string, args ...string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// Leave room for WaitDelay within the two-second command budget, including
 	// descendants that inherited stdout/stderr after the immediate child exits.
 	commandContext, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
-	command := exec.CommandContext(commandContext, "ip", "-j", "-N", flag, "route", "show", "table", "all")
+	command := exec.CommandContext(commandContext, "ip", args...)
 	command.WaitDelay = 100 * time.Millisecond
-	output := &networkRouteOutput{}
-	command.Stdout = networkRouteOutputWriter{output: output}
-	command.Stderr = networkRouteOutputWriter{output: output, stderr: true}
+	output := &ipOutput{}
+	command.Stdout = ipOutputWriter{output: output}
+	command.Stderr = ipOutputWriter{output: output, stderr: true}
 	err := command.Run()
 	if commandContext.Err() != nil {
 		return nil, commandContext.Err()
 	}
 	if output.exceeded {
-		return nil, fmt.Errorf("ip route output exceeds %d bytes", maxNetworkRouteOutputBytes)
+		return nil, fmt.Errorf("ip %s output exceeds %d bytes", operation, maxIPOutputBytes)
 	}
 	if err != nil {
 		message := strings.TrimSpace(output.stderr.String())
 		if message != "" {
-			return nil, fmt.Errorf("ip route: %w: %s", err, message)
+			return nil, fmt.Errorf("ip %s: %w: %s", operation, err, message)
 		}
-		return nil, fmt.Errorf("ip route: %w", err)
+		return nil, fmt.Errorf("ip %s: %w", operation, err)
 	}
 	return output.stdout.Bytes(), nil
 }
 
-type networkRouteOutput struct {
+type ipOutput struct {
 	mu       sync.Mutex
 	stdout   bytes.Buffer
 	stderr   bytes.Buffer
 	exceeded bool
 }
 
-type networkRouteOutputWriter struct {
-	output *networkRouteOutput
+type ipOutputWriter struct {
+	output *ipOutput
 	stderr bool
 }
 
-func (writer networkRouteOutputWriter) Write(data []byte) (int, error) {
+func (writer ipOutputWriter) Write(data []byte) (int, error) {
 	output := writer.output
 	output.mu.Lock()
 	defer output.mu.Unlock()
-	remaining := maxNetworkRouteOutputBytes - output.stdout.Len() - output.stderr.Len()
+	remaining := maxIPOutputBytes - output.stdout.Len() - output.stderr.Len()
 	buffer := &output.stdout
 	if writer.stderr {
 		buffer = &output.stderr
@@ -202,7 +223,7 @@ func (writer networkRouteOutputWriter) Write(data []byte) (int, error) {
 	if len(data) > remaining {
 		n, _ := buffer.Write(data[:remaining])
 		output.exceeded = true
-		return n, errors.New("ip route output exceeds size limit")
+		return n, errors.New("ip output exceeds size limit")
 	}
 	return buffer.Write(data)
 }
@@ -237,7 +258,7 @@ func parseIPDefaultRoutes(data []byte, family string) ([]interfaceDefaultRoute, 
 	if family != "ipv4" && family != "ipv6" {
 		return result, append(parseErrors, fmt.Sprintf("unsupported route family %q", family))
 	}
-	if len(data) > maxNetworkRouteOutputBytes {
+	if len(data) > maxIPOutputBytes {
 		return result, append(parseErrors, "ip route JSON exceeds size limit")
 	}
 	var records []json.RawMessage

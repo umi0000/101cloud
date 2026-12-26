@@ -33,6 +33,7 @@ const columns = [
   { key: 'pool', title: '地址池' },
   { key: 'mode', title: '模式', width: 120 },
   { key: 'target', title: '父网卡 / Incus 网络' },
+  { key: 'host', title: '宿主机通信网卡' },
   { dataIndex: 'project_name', title: '项目' },
   { key: 'status', title: '状态', width: 80 },
   { key: 'validation', title: '验证', width: 100 },
@@ -59,9 +60,15 @@ const columns = [
           {{ poolById.get(record.network_pool_id)?.name ?? `#${record.network_pool_id}` }}
           <span class="text-muted-foreground ml-1 font-mono text-xs">{{ poolById.get(record.network_pool_id)?.cidr }}</span>
         </template>
-        <template v-else-if="column.key === 'mode'"><StatusTag kind="networkMode" :value="record.mode" /></template>
+        <template v-else-if="column.key === 'mode'">
+          <span v-if="record.mode === 'macvlan' && record.incus_network_name">托管 macvlan</span>
+          <StatusTag v-else kind="networkMode" :value="record.mode" />
+        </template>
+        <template v-else-if="column.key === 'host'">
+          {{ record.mode === 'macvlan' ? record.host_interface || '自动选择' : '—' }}
+        </template>
         <template v-else-if="column.key === 'target'">
-          <span class="font-mono text-xs">{{ record.parent_interface ?? record.incus_network_name ?? '—' }}</span>
+          <span class="font-mono text-xs">{{ [record.parent_interface, record.incus_network_name].filter(Boolean).join(' / ') }}</span>
         </template>
         <template v-else-if="column.key === 'status'"><StatusTag kind="simpleStatus" :value="record.status" /></template>
         <template v-else-if="column.key === 'validation'">

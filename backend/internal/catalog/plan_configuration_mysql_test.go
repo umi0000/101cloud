@@ -72,7 +72,7 @@ func TestMySQLPlanPlacementRequiresAllNodeProjectTargets(t *testing.T) {
 		"wrong-architecture": `UPDATE image_nodes SET architecture='aarch64' WHERE id=2`,
 		"gpu-not-ready":      `UPDATE image_nodes SET gpu_ready=FALSE WHERE id=2`,
 		"disabled-node":      `UPDATE nodes SET administrative_state='disabled' WHERE id=2`,
-		"unverified-network": `UPDATE node_network_bindings SET validation_status='pending' WHERE id=2`,
+		"disabled-network":   `UPDATE node_network_bindings SET status='disabled' WHERE id=2`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			exec(statement)
@@ -81,7 +81,7 @@ func TestMySQLPlanPlacementRequiresAllNodeProjectTargets(t *testing.T) {
 			}
 			exec(`UPDATE image_nodes SET project_name='tenant-b',architecture='x86_64',gpu_ready=TRUE WHERE id=2`)
 			exec(`UPDATE nodes SET administrative_state='active' WHERE id=2`)
-			exec(`UPDATE node_network_bindings SET validation_status='verified' WHERE id=2`)
+			exec(`UPDATE node_network_bindings SET status='active' WHERE id=2`)
 		})
 	}
 }

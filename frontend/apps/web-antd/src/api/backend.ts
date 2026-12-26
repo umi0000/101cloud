@@ -329,6 +329,8 @@ export const networkApi = {
     list<NetworkBinding>('/admin/node-network-bindings', q),
   createBinding: (
     body: {
+      create_incus_network?: boolean;
+      host_interface?: string;
       incus_network_name?: string;
       mode: NetworkMode;
       node_id: ID;
@@ -349,10 +351,16 @@ export const networkApi = {
     },
     w: Write,
   ) => post<NetworkPool>('/admin/network-pools', body, w),
+  deleteBinding: (id: ID, w: Write) =>
+    del<null>(`/admin/node-network-bindings/${id}`, {}, w),
+  deletePool: (id: ID, w: Write) =>
+    del<null>(`/admin/network-pools/${id}`, {}, w),
   pool: (id: ID) => detail<NetworkPool>(`/admin/network-pools/${id}`),
   pools: (q?: Query) => list<NetworkPool>('/admin/network-pools', q),
   updateBinding: (id: ID, status: 'active' | 'disabled', w: Write) =>
     patch<NetworkBinding>(`/admin/node-network-bindings/${id}`, { status }, w),
+  updateHostInterface: (id: ID, host_interface: string, w: Write) =>
+    patch<NetworkBinding>(`/admin/node-network-bindings/${id}`, { host_interface }, w),
   updatePool: (
     id: ID,
     body: Partial<{

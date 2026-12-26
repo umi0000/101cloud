@@ -592,6 +592,8 @@ export interface NodeInterface {
   index: number;
   loopback: boolean;
   mac: string;
+  macvlan_mode?: string;
+  macvlan_parent?: string;
   mtu: number;
   name: string;
   up: boolean;
@@ -678,7 +680,9 @@ export interface IPAddress {
 }
 
 export interface NetworkBinding {
+  create_task_id?: ID | null;
   created_at: Time;
+  host_interface?: null | string;
   id: ID;
   incus_network_name: null | string;
   mode: NetworkMode;

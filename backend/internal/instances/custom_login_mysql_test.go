@@ -91,7 +91,7 @@ func TestMySQLCustomLoginHTTPAndSharedFirstBoot(t *testing.T) {
 			body["login"] = LoginRequest{RootPassword: "changed root password"}
 			call(jsonText(body), http.StatusConflict)
 
-			nativeBody, err := workerCreateBody(t.Context(), f.a, r)
+			nativeBody, _, err := workerCreateBody(t.Context(), f.a, r)
 			if err != nil {
 				t.Fatal(err)
 			}

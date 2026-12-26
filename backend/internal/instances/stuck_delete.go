@@ -12,16 +12,32 @@ import (
 	"gorm.io/gorm"
 )
 
+// Old migrations quarantined a second address with only a task reference.
+// Release it in the deletion transaction, never when upgrading the panel.
+const legacyMigrationTask = "instance.network_migrate"
+
+func releaseDeletedLANHolds(db *gorm.DB, instanceID uint64) error {
+	return db.Exec(`UPDATE ip_addresses ip JOIN tasks t ON t.id=ip.reservation_task_id
+		SET ip.status='available', ip.reservation_task_id=NULL, ip.revision=ip.revision+1,
+		    t.result_redacted=JSON_SET(COALESCE(t.result_redacted,JSON_OBJECT()),'$.lan_closed',true),
+		    t.revision=t.revision+1
+		WHERE t.instance_id=? AND t.task_type=? AND ip.instance_id IS NULL AND ip.status='quarantined'`,
+		instanceID, legacyMigrationTask).Error
+}
+
 // The HTTP transaction already holds the owner account and instance locks.
 // Dispatch locks through durable intent and actual HTTP submission, not response
 // waiting. Unidentified intent blocks cleanup; late operation IDs remain journaled.
-func admitStuckDelete(a *platform.App, db *gorm.DB, r platform.Row) (platform.Row, error) {
+func admitStuckDelete(a *platform.App, db *gorm.DB, r platform.Row, admin bool) (platform.Row, error) {
 	var active []platform.Row
 	if err := locked(db).Table("tasks").Where("instance_id=? AND (status IN ? OR (is_instance_mutation=1 AND status='cancelled' AND error_code='task_force_stopped'))", r["id"], []string{"queued", "running", "waiting", "unknown"}).Order("id").Find(&active).Error; err != nil {
 		return nil, err
 	}
 	for _, task := range active {
 		if platform.Text(task["status"]) != "cancelled" && platform.Text(task["task_type"]) == "instance.delete" && platform.Bool(object(task["parameters_redacted"])["cleanup_stuck"]) {
+			if platform.Text(task["status"]) == "unknown" {
+				return reconcileStuckDelete(db, task, admin)
+			}
 			return platform.Row{"task_id": platform.Text(task["id"]), "instance_id": platform.Text(r["id"]), "status": task["status"]}, nil
 		}
 	}
@@ -46,7 +62,23 @@ func admitStuckDelete(a *platform.App, db *gorm.DB, r platform.Row) (platform.Ro
 	if err := db.Table("instances").Where("id=? AND deleted_at IS NULL", r["id"]).Updates(platform.Row{"desired_state": "deleted", "revision": gorm.Expr("revision+1")}).Error; err != nil {
 		return nil, err
 	}
-	return platform.Enqueue(db, "instance.delete", platform.Uint(r["user_id"]), platform.Uint(r["node_id"]), platform.Uint(r["id"]), true, platform.Row{"cleanup_stuck": true, "force": true, "delete_data": true})
+	return platform.Enqueue(db, "instance.delete", platform.Uint(r["user_id"]), platform.Uint(r["node_id"]), platform.Uint(r["id"]), true, platform.Row{"cleanup_stuck": true, "force": true, "delete_data": true, "admin_inventory_cleanup": admin})
+}
+
+// Both entry points lock the source task before calling this. Unknown is
+// not scheduled work: resume through its journal, never enqueue another DELETE.
+func reconcileStuckDelete(db *gorm.DB, source platform.Row, admin bool) (platform.Row, error) {
+	instanceID, sourceID := platform.Uint(source["instance_id"]), platform.Uint(source["id"])
+	var running []platform.Row
+	if err := locked(db).Table("tasks").Select("id,status").
+		Where("instance_id=? AND task_type='instance.reconcile' AND status IN ('queued','running','waiting') AND parameters_redacted->>'$.source_task_id'=?", instanceID, platform.Text(sourceID)).
+		Order("id").Limit(1).Find(&running).Error; err != nil {
+		return nil, err
+	}
+	if len(running) != 0 {
+		return platform.Row{"task_id": platform.Text(running[0]["id"]), "instance_id": platform.Text(instanceID), "status": running[0]["status"]}, nil
+	}
+	return platform.Enqueue(db, "instance.reconcile", platform.Uint(source["user_id"]), platform.Uint(source["node_id"]), instanceID, false, platform.Row{"source_task_id": sourceID, "admin_inventory_cleanup": admin})
 }
 
 func nativeMissing(err error) bool {
@@ -54,11 +86,38 @@ func nativeMissing(err error) bool {
 	return errors.As(err, &e) && e.Code == "native_not_found"
 }
 
+// Guest exec cannot create or restart an Incus instance. Only an explicit
+// cleanup may settle these revoked, fenced requests from the project operation
+// inventory below instead of requiring an operation ID that may never arrive.
+func cleanupGuestExec(step platform.Row) bool {
+	if platform.Text(step["source_status"]) != "cancelled" {
+		return false
+	}
+	switch platform.Text(step["source_error"]) {
+	case "superseded_by_cleanup", "task_force_stopped":
+	default:
+		return false
+	}
+	key := platform.Text(step["step_key"])
+	switch platform.Text(step["source_type"]) {
+	case legacyMigrationTask:
+		switch key {
+		case "lan.guest", "lan.rollback.guest", "lan.trial", "lan.unstage", "lan.verify", "lan.rollback.verify":
+			return true
+		}
+	case "instance.create", "instance.start", "instance.restart", "instance.resize", "instance.reconcile":
+		return initializationStage(key)
+	}
+	return false
+}
+
 // Resolve asynchronous mutations before checking absence: a project listing
 // alone cannot prove that a previously accepted CREATE will not appear later.
 func stuckDeleteQuiescent(ctx context.Context, a *platform.App, j platform.Job, r platform.Row) error {
 	var steps []platform.Row
-	if err := a.DB.WithContext(ctx).Table("task_steps s").Select("s.*").Joins("JOIN tasks t ON t.id=s.task_id").Where("t.instance_id=? AND t.id<>?", j.InstanceID, j.ID).Find(&steps).Error; err != nil {
+	if err := a.DB.WithContext(ctx).Table("task_steps s").
+		Select("s.step_key,s.status,s.error_code,s.operation_id,s.result_redacted,t.task_type AS source_type,t.status AS source_status,t.error_code AS source_error").
+		Joins("JOIN tasks t ON t.id=s.task_id").Where("t.instance_id=? AND t.id<>?", j.InstanceID, j.ID).Find(&steps).Error; err != nil {
 		return err
 	}
 	seen := map[string]bool{}
@@ -66,15 +125,19 @@ func stuckDeleteQuiescent(ctx context.Context, a *platform.App, j platform.Job, 
 		op := platform.Text(step["operation_id"])
 		if op == "" {
 			key, status := platform.Text(step["step_key"]), platform.Text(step["status"])
-			mutation := key == "create.native" || key == "delete.native" || key == cloudInitPrepareStep || strings.HasPrefix(key, "state.") || key == "resize.native" || key == "gpu.configure" || initializationStage(key)
+			mutation := key == "create.native" || key == "delete.native" || key == cloudInitPrepareStep || strings.HasPrefix(key, "state.") || key == "resize.native" || key == "gpu.configure" || initializationStage(key) || key == "lan.native" || key == "lan.rollback.native"
 			terminal := status == "succeeded" || status == "failed" || (status == "cancelled" && platform.Text(step["error_code"]) != "superseded_by_cleanup" && platform.Text(step["error_code"]) != "task_force_stopped")
-			if mutation && !terminal && !platform.Bool(object(step["result_redacted"])["native_dispatch_fenced"]) {
+			evidence := object(step["result_redacted"])
+			fenced := platform.Bool(evidence["native_dispatch_fenced"])
+			if mutation && !terminal && !fenced {
 				return unresolvedStuckSubmission()
 			}
-			if platform.Bool(object(step["result_redacted"])["native_dispatch_started"]) && platform.Text(step["status"]) != "succeeded" {
-				return unresolvedStuckSubmission()
+			if platform.Bool(evidence["native_dispatch_started"]) && status != "succeeded" {
+				if !fenced || !platform.Bool(r["stuck_cleanup"]) || !cleanupGuestExec(step) {
+					return unresolvedStuckSubmission()
+				}
 			}
-			continue // An unsent/revoked request cannot outlive the dispatch fence.
+			continue
 		}
 		if !strings.HasPrefix(op, "/1.0/operations/") {
 			op = "/1.0/operations/" + url.PathEscape(op)
@@ -98,6 +161,12 @@ func stuckDeleteQuiescent(ctx context.Context, a *platform.App, j platform.Job, 
 			return err
 		}
 	}
+	return checkProjectOperations(ctx, a, j, r, false)
+}
+
+// In inventory-only cleanup never cancel a native request on a name match.
+// If any operation is still targeting this instance, retain all reservations.
+func checkProjectOperations(ctx context.Context, a *platform.App, j platform.Job, r platform.Row, inventoryOnly bool) error {
 	// Incus groups recursive operation metadata by state. Inventory is scoped to
 	// the frozen project. Unknown/incomplete active resources fail closed.
 	v, err := a.Agent(ctx, j.NodeID, http.MethodGet, "/1.0/operations?recursion=1&project="+url.QueryEscape(platform.Text(r["project_name"])), nil)
@@ -131,7 +200,7 @@ func stuckDeleteQuiescent(ctx context.Context, a *platform.App, j platform.Job, 
 					continue
 				}
 				items, ok := entries.([]any)
-				if !ok {
+				if !ok || len(items) == 0 {
 					return errors.New("native operation resource list incomplete")
 				}
 				for _, entry := range items {
@@ -143,6 +212,9 @@ func stuckDeleteQuiescent(ctx context.Context, a *platform.App, j platform.Job, 
 						continue
 					}
 					if target.Path == "/1.0/instances/"+url.PathEscape(platform.Text(r["incus_name"])) || target.Path == "/1.0/containers/"+url.PathEscape(platform.Text(r["incus_name"])) {
+						if inventoryOnly {
+							return platform.E(409, "operation_pending", "Incus 仍有针对该实例的操作，已保留资源，请等待操作结束后重新确认强制删除。")
+						}
 						id := platform.Text(op["id"])
 						if id == "" {
 							return errors.New("pending native mutation omitted identity")

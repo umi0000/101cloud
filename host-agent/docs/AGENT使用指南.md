@@ -214,6 +214,7 @@ GET /agent/v1/resources
 | `index` / `name` | 系统接口索引和名称，如ens18、incusbr0、VLAN、veth或lo |
 | `mac` / `mtu` | MAC和MTU；loopback等接口MAC可为空 |
 | `up` / `loopback` | 管理状态是否UP、是否回环，不等于外网可达 |
+| `macvlan_parent` / `macvlan_mode` | 可选，仅在确认本机 macvlan 的父接口和模式时返回；模式为 `bridge`、`private`、`vepa`、`passthru` 或 `source` |
 | `addresses[]` | 每个IPv4/IPv6的family、address、prefix_length、netmask、network |
 | `default_routes[]` | 默认路由候选，含family、gateway、metric、table、weight；不擅自挑一个网关 |
 | `dns` | 此接口的servers、source和可选error，不能将未知DNS当作空闲配置 |
@@ -246,6 +247,10 @@ GET /agent/v1/resources
 ```
 
 接口地址取自本机真实配置，网段按地址前缀计算，不按IP地址类别猜掩码。Linux默认路由采集需要iproute2的`ip`命令，通过JSON读取IPv4/IPv6和路由表信息；命令执行受期限和输出上限约束。网卡可有多个地址和默认路由，ECMP下一跳按各接口分别返回；gateway为空可表示直连默认路由，不自动猜成网段中的`.1`。table用于区分main及策略路由表，weight是多路径权重；这些候选不构成对完整`ip rule`选路结果的保证。
+
+Linux 上通过只读的 `ip -j -d link show` 识别 macvlan，按名称和索引核对本机子接口及其父接口。例如 `{"name":"macvlan0","macvlan_parent":"enp14s0","macvlan_mode":"bridge"}` 表示容器的 macvlan 父接口是 `enp14s0`，即使该接口没有 IP，也不要把 `macvlan0` 当作容器父接口。宿主机地址和路由仍列在实际持有它们的 `macvlan0` 上；对其直连网段的候选 IPv4，可用 `macvlan0` 调用第 5.4 节的探测接口。
+
+链路查询有时间和输出大小限制。缺少 `ip`、查询失败、跨网络命名空间、信息不完整或非 Linux 时省略可选字段，不据名称猜测父接口或模式，也不因此丢弃已有地址、路由和 DNS。旧 Agent 没有这些字段；缺字段不能作为宿主机已建立 bridge 模式 macvlan 的证据。默认路由采集失败仍通过 `network_errors` 独立报告。
 
 DNS优先通过本机systemd-resolved的D-Bus查询，按接口索引关联，不解析本地化终端文本。resolved的全局index=0项放入`system_dns`，其他项只放对应接口；全局servers为空不代表所有接口没有DNS。resolved不可用时，系统级可后备读取resolv.conf；只有确认是resolved stub时才尝试其上游文件。loopback解析器仅列为stub_servers，不作为可直接给新容器使用的upstream；未能确定归属的接口DNS保持unavailable并给出error，不把全局DNS复制到所有网卡。
 

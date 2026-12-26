@@ -127,7 +127,7 @@ func (a *App) AgentConditional(ctx context.Context, nodeID uint64, method, path 
 		// a rejected/rolled-back request never interrupts the worker.
 		err := a.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			var task Row
-			if err := tx.Raw("SELECT id,instance_id,task_type,parameters_redacted FROM tasks WHERE id=? AND lease_generation=? AND status='running' AND lease_until>? FOR UPDATE", dispatch.job.ID, dispatch.job.LeaseGeneration, a.Time()).Scan(&task).Error; err != nil {
+			if err := tx.Raw("SELECT id,instance_id,user_id,node_id,task_type,parameters_redacted FROM tasks WHERE id=? AND lease_generation=? AND status='running' AND lease_until>? FOR UPDATE", dispatch.job.ID, dispatch.job.LeaseGeneration, a.Time()).Scan(&task).Error; err != nil {
 				return err
 			}
 			if Uint(task["id"]) != dispatch.job.ID || nodeID != dispatch.job.NodeID {
@@ -144,10 +144,8 @@ func (a *App) AgentConditional(ctx context.Context, nodeID uint64, method, path 
 				if locked != instanceID {
 					return errors.New("task instance identity is missing")
 				}
-				if !TaskCanResolveMutationBarrier(task) {
-					if err := TaskMutationBarrier(tx, instanceID); err != nil {
-						return err
-					}
+				if err := CheckWorkerMutationBarrier(tx, task); err != nil {
+					return err
 				}
 			}
 			// Independently commit intent before bytes can leave this process.

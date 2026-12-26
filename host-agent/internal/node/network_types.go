@@ -42,6 +42,8 @@ type NetworkInterface struct {
 	MTU           int              `json:"mtu"`
 	Up            bool             `json:"up"`
 	Loopback      bool             `json:"loopback"`
+	MacvlanParent string           `json:"macvlan_parent,omitempty"`
+	MacvlanMode   string           `json:"macvlan_mode,omitempty"`
 	Addresses     []NetworkAddress `json:"addresses"`
 	DefaultRoutes []DefaultRoute   `json:"default_routes"`
 	DNS           InterfaceDNS     `json:"dns"`

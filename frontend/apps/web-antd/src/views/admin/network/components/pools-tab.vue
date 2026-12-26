@@ -6,9 +6,11 @@ import { onMounted, ref, shallowRef } from 'vue';
 import { Button, Space, Table } from 'ant-design-vue';
 
 import { networkApi } from '#/api/backend';
+import { revisionTag } from '#/api/request';
+import ConfirmAction from '#/components/confirm-action.vue';
 import CursorPager from '#/components/cursor-pager.vue';
 import StatusTag from '#/components/status-tag.vue';
-import { useCursorList } from '#/composables/api';
+import { useAction, useCursorList } from '#/composables/api';
 
 import PoolAddresses from './pool-addresses.vue';
 import PoolDrawer from './pool-drawer.vue';
@@ -23,13 +25,38 @@ const columns = [
   { key: 'gateway', title: '网关' },
   { key: 'dns', title: 'DNS' },
   { key: 'status', title: '状态', width: 80 },
-  { key: 'op', title: '', width: 120 },
+  { key: 'op', title: '操作', width: 160 },
 ];
 
 const drawerOpen = ref(false);
 const editing = shallowRef<NetworkPoolView | null>(null);
 const addressesOpen = ref(false);
 const addressesPool = shallowRef<NetworkPoolView | null>(null);
+const deleting = shallowRef<NetworkPoolView | null>(null);
+const remove = useAction();
+
+function requestDelete(pool: NetworkPoolView) {
+  remove.resetKey();
+  deleting.value = pool;
+}
+
+async function confirmDelete() {
+  const pool = deleting.value;
+  if (!pool) return false;
+  const result = await remove.run(
+    (key) => networkApi.deletePool(pool.id, { ifMatch: revisionTag(pool.revision), key }),
+    {
+      onConflict: () => {
+        deleting.value = null;
+        return list.load();
+      },
+      success: '地址池及空闲地址已删除',
+    },
+  );
+  if (!result) return false;
+  list.reset();
+  return true;
+}
 
 function openDrawer(pool: NetworkPoolView | null) {
   editing.value = pool;
@@ -72,6 +99,7 @@ function openAddresses(pool: NetworkPoolView) {
           <Space :size="0">
             <Button size="small" type="link" @click="openAddresses(record as NetworkPoolView)">地址</Button>
             <Button size="small" type="link" @click="openDrawer(record as NetworkPoolView)">编辑</Button>
+            <Button danger size="small" type="link" @click="requestDelete(record as NetworkPoolView)">删除</Button>
           </Space>
         </template>
       </template>
@@ -84,6 +112,16 @@ function openAddresses(pool: NetworkPoolView) {
       @next="list.nextPage"
       @prev="list.prevPage"
       @refresh="list.load"
+    />
+    <ConfirmAction
+      v-if="deleting"
+      danger
+      :description="`将永久删除 ${deleting.name}（${deleting.cidr}）和池内所有空闲地址。请先删除关联的节点网络绑定。`"
+      ok-text="删除地址池"
+      :on-confirm="confirmDelete"
+      :open="true"
+      :title="`删除地址池 #${deleting.id}？`"
+      @update:open="deleting = null"
     />
     <PoolDrawer v-model:open="drawerOpen" :pool="editing" @saved="list.load" />
     <PoolAddresses v-model:open="addressesOpen" :pool="addressesPool" @changed="list.load" />

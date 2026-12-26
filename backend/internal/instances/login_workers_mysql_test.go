@@ -52,7 +52,7 @@ func TestMySQLLoginInitializationWaitsOnceWithoutAdminTemplateOrSecretSnapshots(
 	if err = db.Table("instances").Where("id=?", job.InstanceID).Update("login_config_ciphertext", sealed).Error; err != nil {
 		t.Fatal(err)
 	}
-	body, err := workerCreateBody(t.Context(), a, r)
+	body, _, err := workerCreateBody(t.Context(), a, r)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +222,7 @@ func TestMySQLNetworkOnlyCreateSuppressesSSHAndWaitsOnce(t *testing.T) {
 		}
 	})
 	db, a, job, r, _ := creationCleanupDB(t, handler)
-	legacy, err := workerCreateBody(t.Context(), a, r)
+	legacy, _, err := workerCreateBody(t.Context(), a, r)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,7 +233,7 @@ func TestMySQLNetworkOnlyCreateSuppressesSSHAndWaitsOnce(t *testing.T) {
 	if err := db.Table("instances").Where("id=?", job.InstanceID).Update("incus_config_snapshot", r["incus_config_snapshot"]).Error; err != nil {
 		t.Fatal(err)
 	}
-	body, err := workerCreateBody(t.Context(), a, r)
+	body, _, err := workerCreateBody(t.Context(), a, r)
 	if err != nil {
 		t.Fatal(err)
 	}

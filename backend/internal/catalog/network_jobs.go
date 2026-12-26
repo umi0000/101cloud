@@ -34,6 +34,8 @@ func networkRegisterBindings(a *platform.App, admin *gin.RouterGroup) {
 			Mode    string `json:"mode"`
 			Parent  string `json:"parent_interface"`
 			Network string `json:"incus_network_name"`
+			Host    string `json:"host_interface"`
+			Create  bool   `json:"create_incus_network"`
 		}
 		if e := platform.Decode(c, &in); e != nil {
 			return nil, e
@@ -53,8 +55,27 @@ func networkRegisterBindings(a *platform.App, admin *gin.RouterGroup) {
 		if _, e = platform.Get(db, "network_pools", pool, true); e != nil {
 			return nil, e
 		}
-		if !networkName(in.Project) || ((in.Mode == "bridge" || in.Mode == "macvlan") && (!networkName(in.Parent) || in.Network != "")) || (in.Mode == "managed_bridge" && (!networkName(in.Network) || in.Parent != "")) || (in.Mode != "bridge" && in.Mode != "macvlan" && in.Mode != "managed_bridge") {
-			return nil, networkError("网络绑定目标、项目或模式无效：bridge/macvlan 需要父接口，managed_bridge 需要 Incus 网络名。")
+		if !networkName(in.Project) || in.Mode != "macvlan" && (in.Host != "" || in.Create) {
+			return nil, networkError("项目名称无效，或为非 macvlan 模式指定了通信网卡或创建选项。")
+		}
+		switch in.Mode {
+		case "macvlan":
+			if !networkName(in.Parent) || !validHostInterface(in.Parent, in.Host) {
+				return nil, networkError("请指定容器父网卡，宿主机通信网卡须与父网卡不同。")
+			}
+			if in.Create && (!validPresetName(in.Network) || in.Network == in.Parent || in.Network == in.Host) || !in.Create && in.Network != "" {
+				return nil, networkError("仅创建托管 macvlan 时填写新网络名，长度 1–15，不能与已有网卡重名。")
+			}
+		case "bridge":
+			if !networkName(in.Parent) || in.Network != "" {
+				return nil, networkError("bridge 需要父接口，不接受 Incus 网络名。")
+			}
+		case "managed_bridge":
+			if !networkName(in.Network) || in.Parent != "" {
+				return nil, networkError("managed_bridge 需要 Incus 网络名，不接受父接口。")
+			}
+		default:
+			return nil, networkError("网络绑定模式无效。")
 		}
 		r := platform.Row{"node_id": node, "network_pool_id": pool, "project_name": in.Project, "mode": in.Mode, "status": "disabled", "validation_status": "pending", "validation_details": "{}", "revision": 1}
 		if in.Parent != "" {
@@ -63,10 +84,26 @@ func networkRegisterBindings(a *platform.App, admin *gin.RouterGroup) {
 		if in.Network != "" {
 			r["incus_network_name"] = in.Network
 		}
+		if in.Host != "" {
+			r["host_interface"] = in.Host
+		}
 		if e = db.Table("node_network_bindings").Create(&r).Error; e != nil {
 			return nil, platform.WrapDB(e)
 		}
-		r, e = platform.Get(db, "node_network_bindings", platform.Uint(r["@id"]), false)
+		id, e := platform.InsertedID(r)
+		if e != nil {
+			return nil, e
+		}
+		if in.Create {
+			task, err := platform.Enqueue(db, macvlanCreateTask, platform.Current(c).ID, node, 0, false, platform.Row{"binding_id": platform.Text(id)})
+			if err != nil {
+				return nil, err
+			}
+			if err = db.Table("node_network_bindings").Where("id=?", id).Update("create_task_id", task["task_id"]).Error; err != nil {
+				return nil, err
+			}
+		}
+		r, e = platform.Get(db, "node_network_bindings", id, false)
 		if e != nil {
 			return nil, e
 		}
@@ -87,21 +124,39 @@ func networkRegisterBindings(a *platform.App, admin *gin.RouterGroup) {
 			return nil, e
 		}
 		var in struct {
-			Status string `json:"status"`
+			Status string  `json:"status"`
+			Host   *string `json:"host_interface"`
 		}
 		if e = platform.Decode(c, &in); e != nil {
 			return nil, e
+		}
+		if in.Host != nil {
+			if in.Status != "" || platform.Text(r["mode"]) != "macvlan" || !validHostInterface(platform.Text(r["parent_interface"]), *in.Host) || *in.Host != "" && *in.Host == platform.Text(r["incus_network_name"]) {
+				return nil, networkError("仅 macvlan 可单独修改宿主机通信网卡，不能使用容器父网卡或托管网络名。")
+			}
+			changes := platform.Row{"host_interface": nil, "validation_status": "pending", "validated_at": nil, "validation_details": "{}"}
+			if *in.Host != "" {
+				changes["host_interface"] = *in.Host
+			}
+			r, e = platform.Save(c, a, "node_network_bindings", r, changes)
+			if e != nil {
+				return nil, e
+			}
+			return networkPublic(r, false), nil
 		}
 		if in.Status != "active" && in.Status != "disabled" {
 			return nil, networkError("status 必须为 active 或 disabled。")
 		}
 		if in.Status == "active" {
+			if e = requireMacvlanCreated(platform.DB(c, a), r); e != nil {
+				return nil, e
+			}
 			p, e := platform.Get(platform.DB(c, a), "network_pools", platform.Uint(r["network_pool_id"]), true)
 			if e != nil {
 				return nil, e
 			}
-			if platform.Text(r["validation_status"]) != "verified" || platform.Text(p["status"]) != "active" {
-				return nil, platform.E(409, "network_unverified", "请先完成网络绑定的只读验证，并启用对应地址池，再启用绑定。")
+			if platform.Text(p["status"]) != "active" {
+				return nil, platform.E(409, "network_unavailable", "请先启用对应地址池，再启用绑定。")
 			}
 		}
 		r, e = platform.Save(c, a, "node_network_bindings", r, platform.Row{"status": in.Status})
@@ -117,6 +172,9 @@ func networkRegisterBindings(a *platform.App, admin *gin.RouterGroup) {
 		}
 		var in struct{}
 		if e = platform.Decode(c, &in); e != nil {
+			return nil, e
+		}
+		if e = requireMacvlanCreated(platform.DB(c, a), r); e != nil {
 			return nil, e
 		}
 		r, e = platform.Save(c, a, "node_network_bindings", r, platform.Row{"status": "disabled", "validation_status": "pending", "validated_at": nil})
@@ -242,6 +300,13 @@ func networkInspect(ctx context.Context, a *platform.App, node uint64, b, p plat
 	if mode == "managed_bridge" {
 		target = platform.Text(b["incus_network_name"])
 	}
+	communication := target
+	if mode == "macvlan" {
+		communication, e = macvlanInterface(interfaces, b, start, end)
+		if e != nil {
+			return fail(e.Error())
+		}
+	}
 	reachable, found := false, false
 	for _, value := range interfaces {
 		iface := networkMap(value)
@@ -257,7 +322,7 @@ func networkInspect(ctx context.Context, a *platform.App, node uint64, b, p plat
 			if ip.BitLen() == start.BitLen() && ip.Compare(start) >= 0 && ip.Compare(end) <= 0 {
 				return fail("实例分配地址范围包含节点自身地址，请调整地址池范围排除主机地址。")
 			}
-			if platform.Text(iface["name"]) == target && prefix.Contains(ip) {
+			if platform.Text(iface["name"]) == communication && prefix.Contains(ip) {
 				reachable = true
 			}
 		}
@@ -278,6 +343,8 @@ func networkInspect(ctx context.Context, a *platform.App, node uint64, b, p plat
 		return fail("缺少完整的 Incus 网络库存，请检查节点网络读取权限。")
 	}
 	targetSeen := false
+	preset := platform.Text(b["incus_network_name"])
+	needPreset := mode == "macvlan" && preset != ""
 	for _, v := range networks {
 		n := networkMap(v)
 		if n == nil {
@@ -286,6 +353,12 @@ func networkInspect(ctx context.Context, a *platform.App, node uint64, b, p plat
 		config := networkMap(n["config"])
 		name := platform.Text(n["name"])
 		isTarget := name == target
+		if needPreset && name == preset {
+			if !macvlanMatches(b, n) {
+				return fail("托管 macvlan 网络的归属或父网卡不匹配。")
+			}
+			needPreset = false
+		}
 		if isTarget {
 			targetSeen = true
 			if mode == "macvlan" {
@@ -298,6 +371,10 @@ func networkInspect(ctx context.Context, a *platform.App, node uint64, b, p plat
 			if mode == "managed_bridge" && !platform.Bool(n["managed"]) {
 				return fail("managed_bridge 模式需要 Incus 托管的桥接网络。")
 			}
+		}
+		// Managed macvlan presets have no DHCP server or lease endpoint.
+		if n["type"] == "macvlan" {
+			continue
 		}
 		if platform.Bool(n["managed"]) {
 			leases, e := a.Agent(ctx, node, "GET", "/1.0/networks/"+url.PathEscape(name)+"/leases?project="+project, nil)
@@ -359,8 +436,11 @@ func networkInspect(ctx context.Context, a *platform.App, node uint64, b, p plat
 			}
 		}
 	}
+	if needPreset {
+		return fail("当前 Incus 项目中找不到绑定的托管 macvlan 网络。")
+	}
 	if !targetSeen || !reachable {
 		return fail("目标网络缺失或未确认子网可达，请检查接口地址、网关及绑定目标。")
 	}
-	return platform.Row{"direct": true, "nat": false, "host_addresses_excluded": true, "dhcp_ranges_excluded": true, "reachable": true, "mode": mode}, nil
+	return platform.Row{"direct": true, "nat": false, "host_addresses_excluded": true, "dhcp_ranges_excluded": true, "reachable": true, "mode": mode, "host_interface": communication}, nil
 }

@@ -326,13 +326,78 @@ func TestMySQLCreateWorkerUsesFrozenLocalImageWithoutCatalogLookup(t *testing.T)
 	if err := db.Exec("DELETE FROM images").Error; err != nil {
 		t.Fatal(err)
 	}
-	body, err := workerCreateBody(t.Context(), a, instance)
+	body, _, err := workerCreateBody(t.Context(), a, instance)
 	if err != nil {
 		t.Fatal(err)
 	}
 	source := object(body["source"])
 	if len(source) != 2 || platform.Text(source["type"]) != "image" || platform.Text(source["fingerprint"]) != strings.Repeat("a", 64) || platform.Text(body["architecture"]) != "x86_64" || requests.Load() != 1 {
 		t.Fatalf("worker did not use frozen local source: %+v, requests=%d", body, requests.Load())
+	}
+}
+
+func TestMySQLMacvlanCreateAndImport(t *testing.T) {
+	f, r, _ := stuckDeleteFixture(t)
+	f.exec(`UPDATE node_network_bindings SET mode='macvlan',parent_interface='enp14s0',host_interface='macvlan0',mtu=1500 WHERE id=1`)
+	ctx := t.Context()
+	direct, _, err := workerCreateBody(ctx, f.a, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nic := object(object(direct["devices"])["eth0"])
+	if nic["parent"] != "enp14s0" || nic["nictype"] != "macvlan" || nic["mtu"] != "1500" || nic["network"] != nil || nic["ipv4.address"] != nil {
+		t.Fatalf("incorrect direct NIC: %v", nic)
+	}
+	spec := Spec{ImageID: "1", NetworkOptionID: "1", InstanceType: "container"}
+	native := platform.Row{"architecture": "x86_64", "config": platform.Row{"volatile.base_image": workerFingerprint(r["image_fingerprint"])}, "devices": direct["devices"]}
+	checkImport := func() error {
+		return workerImportNetwork(ctx, f.a, 1, spec, native, "default", "192.0.2.10")
+	}
+	if err := checkImport(); err != nil {
+		t.Fatalf("direct import: %v", err)
+	}
+	task, err := platform.Enqueue(f.db, "network.macvlan_create", 1, 1, 0, false, platform.Row{"binding_id": "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`UPDATE tasks SET status='succeeded',finished_at=NOW(6) WHERE id=?`, task["task_id"])
+	f.exec(`UPDATE node_network_bindings SET incus_network_name='lan',create_task_id=? WHERE id=1`, task["task_id"])
+	var drift atomic.Bool
+	f.native = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != "GET" || req.URL.Path != "/1.0/networks/lan" || req.URL.Query().Get("project") != "default" {
+			t.Errorf("unexpected network request: %s %s", req.Method, req.URL)
+		}
+		parent := "enp14s0"
+		if drift.Load() {
+			parent = "macvlan0"
+		}
+		cfg := platform.Row{"parent": parent, "mtu": "1500", "user.101cloud.binding_id": "1", "user.101cloud.task_id": platform.Text(task["task_id"])}
+		_ = json.NewEncoder(w).Encode(platform.Row{"metadata": platform.Row{"name": "lan", "type": "macvlan", "project": "default", "managed": true, "status": "Created", "config": cfg}})
+	})
+	if err := checkImport(); err == nil {
+		t.Fatal("managed binding accepted a direct NIC")
+	}
+	body, _, err := workerCreateBody(ctx, f.a, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nic = object(object(body["devices"])["eth0"])
+	if len(nic) != 3 || nic["type"] != "nic" || nic["name"] != "eth0" || nic["network"] != "lan" || !strings.Contains(platform.Text(object(body["config"])["cloud-init.network-config"]), "192.0.2.10/24") {
+		t.Fatalf("incorrect managed NIC or missing guest IP: %v", nic)
+	}
+	native["devices"] = body["devices"]
+	native["expanded_devices"] = platform.Row{"eth0": platform.Row{"type": "nic", "name": "eth0", "network": "lan", "parent": "enp14s0", "nictype": "macvlan", "mtu": "1500"}}
+	if err := checkImport(); err != nil {
+		t.Fatalf("managed import failed: %v", err)
+	}
+	nic["ipv4.address"] = "192.0.2.10"
+	if err := checkImport(); err == nil {
+		t.Fatal("import ignored a conflicting writable NIC")
+	}
+	delete(nic, "ipv4.address")
+	drift.Store(true)
+	if _, _, err := workerCreateBody(ctx, f.a, r); err == nil || checkImport() == nil {
+		t.Fatal("create or import accepted a preset with a changed parent")
 	}
 }
 

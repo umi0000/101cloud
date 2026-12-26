@@ -28,6 +28,27 @@ func taskCanResolveMutationBarrier(kind string, parameters []byte) bool {
 	return (kind == "instance.delete" && input.Cleanup) || (kind == "instance.reconcile" && (input.ReadOnly || strings.HasPrefix(input.Reason, "credit-enforcement:"))) || (kind == "instance.stop" && strings.HasPrefix(input.Reason, "credit-enforcement:"))
 }
 
+// A reconciliation worker runs under its own lease. It inherits cleanup
+// authority only while holding the original same-instance delete claim.
+func CheckWorkerMutationBarrier(db *gorm.DB, task Row) error {
+	if TaskCanResolveMutationBarrier(task) {
+		return nil
+	}
+	instanceID := Uint(task["instance_id"])
+	if Text(task["task_type"]) == "instance.reconcile" && instanceID != 0 {
+		var claimed bool
+		err := db.Raw(`SELECT EXISTS(SELECT 1 FROM tasks
+			WHERE instance_id=? AND node_id=? AND user_id=?
+			AND task_type='instance.delete' AND status='unknown' AND lease_owner=?
+			AND parameters_redacted->>'$.cleanup_stuck'='true')`,
+			instanceID, task["node_id"], task["user_id"], "reconcile:"+Text(task["id"])).Scan(&claimed).Error
+		if err != nil || claimed {
+			return err
+		}
+	}
+	return TaskMutationBarrier(db, instanceID)
+}
+
 func TaskMutationBarrier(db *gorm.DB, instanceID uint64) error {
 	if instanceID == 0 {
 		return nil

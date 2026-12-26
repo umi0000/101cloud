@@ -251,6 +251,131 @@ func TestMySQLStuckDeleteOfflineAndIdentityConflictsRetainReservations(t *testin
 	}
 }
 
+func retryStuckDelete(t *testing.T, f *planConfigurationFixture, job platform.Job) platform.Job {
+	t.Helper()
+	r := f.instance(job.InstanceID)
+	path := fmt.Sprintf("/instances/%d", job.InstanceID)
+	confirm := func() uint64 {
+		out := f.call(true, http.MethodDelete, path, stuckDeleteBody(r), platform.Uint(r["revision"]), http.StatusAccepted, "")
+		return platform.Uint(out["task_id"])
+	}
+	before := f.count("tasks")
+	id := confirm()
+	if id == job.ID || id == 0 {
+		t.Fatal("fresh confirmation returned an unscheduled unknown task")
+	}
+	source, err := platform.Get(f.db, "tasks", job.ID, false)
+	if err != nil || platform.Text(source["status"]) != "unknown" {
+		t.Fatal("reconfirmation discarded original cleanup evidence")
+	}
+	out := f.call(true, http.MethodPost, fmt.Sprintf("/tasks/%d/reconcile", job.ID), platform.Row{}, platform.Uint(source["revision"]), http.StatusAccepted, "")
+	if platform.Uint(out["task_id"]) != id || confirm() != id {
+		t.Fatal("task and instance pages did not share the queued reconciliation")
+	}
+	wrapper := stuckDeleteClaim(t, f, id)
+	if wrapper.Type != "instance.reconcile" || platform.Uint(object(string(wrapper.Parameters))["source_task_id"]) != job.ID {
+		t.Fatal("did not reconcile the original cleanup task")
+	}
+	if confirm() != id || f.count("tasks") != before+1 {
+		t.Fatal("created another task while cleanup reconciliation was running")
+	}
+	return wrapper
+}
+
+func TestMySQLStuckDeleteMissingGuestOperationRequiresQuiescence(t *testing.T) {
+	f, r, old := memberStuckDeleteFixture(t)
+	f.exec("UPDATE tasks SET status='unknown',phase='login.cloud-ready' WHERE id=?", old["id"])
+	f.exec(`INSERT INTO task_steps(task_id,step_key,attempt,status,parameters_redacted,result_redacted)
+		VALUES(?,'login.cloud-ready',1,'unknown',JSON_OBJECT(),JSON_OBJECT('native_dispatch_fenced',true,'native_dispatch_started',true))`, old["id"])
+	job := stuckDeleteClaim(t, f, stuckDeleteAccept(f, r))
+	var active atomic.Bool
+	active.Store(true)
+	f.native = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodGet {
+			t.Errorf("must not replay an exec or mutate an absent instance: %s %s", req.Method, req.URL)
+		}
+		if req.URL.Path == "/1.0/operations" && active.Load() {
+			op := platform.Row{"status_code": 103, "resources": platform.Row{"instances": []string{"/1.0/instances/" + platform.Text(r["incus_name"])}}}
+			_ = json.NewEncoder(w).Encode(platform.Row{"type": "sync", "metadata": platform.Row{"running": []any{op}}})
+			return
+		}
+		stuckNativeAbsent(w, req)
+	})
+	if err := runDelete(t.Context(), f.a, job); err == nil || f.instance(job.InstanceID)["deleted_at"] != nil {
+		t.Fatal("unresolved active guest operation did not block reclamation")
+	}
+	ip, err := platform.Get(f.db, "ip_addresses", 1, false)
+	if err != nil || platform.Uint(ip["instance_id"]) != job.InstanceID {
+		t.Fatal("released address before confirming quiescence")
+	}
+	active.Store(false)
+	if err := stuckDeleteQuiescent(t.Context(), f.a, job, r); err == nil {
+		t.Fatal("unscoped observation accepted an ambiguous guest dispatch")
+	}
+	f.exec("UPDATE tasks SET status='unknown',lease_owner=NULL,lease_until=NULL WHERE id=?", job.ID)
+	wrapper := retryStuckDelete(t, f, job)
+	if err := runReconcile(t.Context(), f.a, wrapper); err != nil {
+		t.Fatal(err)
+	}
+	ip, err = platform.Get(f.db, "ip_addresses", 1, false)
+	if err != nil || platform.Text(ip["status"]) != "available" || f.instance(job.InstanceID)["deleted_at"] == nil {
+		t.Fatal("absent instance was not reclaimed after its guest operations ended")
+	}
+}
+
+func TestMySQLAdminInventoryCleanup(t *testing.T) {
+	f, r, old := stuckDeleteFixture(t)
+	f.exec("UPDATE tasks SET status='unknown' WHERE id=?", old["id"])
+	f.exec(`INSERT INTO task_steps(task_id,step_key,attempt,status,parameters_redacted,result_redacted)
+		VALUES(?,'create.native',1,'unknown',JSON_OBJECT(),JSON_OBJECT('native_dispatch_fenced',true,'native_dispatch_started',true))`, old["id"])
+	f.exec("UPDATE instances SET incus_uuid='expected-uuid' WHERE id=?", r["id"])
+	out := f.call(true, http.MethodDelete, "/instances/"+platform.Text(r["id"]), stuckDeleteBody(r), platform.Uint(r["revision"]), http.StatusAccepted, "")
+	job := stuckDeleteClaim(t, f, platform.Uint(out["task_id"]))
+	var phase, reads atomic.Int64
+	f.native = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodGet {
+			t.Errorf("unexpected native mutation %s", req.Method)
+		}
+		switch req.URL.Path {
+		case "/1.0/operations":
+			n := reads.Add(1)
+			if phase.Load() == 0 {
+				http.Error(w, "offline", 503)
+				return
+			}
+			if phase.Load() == 1 || (phase.Load() == 3 && n == 2) {
+				op := platform.Row{"id": "creating", "status_code": 103, "resources": platform.Row{"instances": []string{"/1.0/instances/" + platform.Text(r["incus_name"])}}}
+				_ = json.NewEncoder(w).Encode(platform.Row{"metadata": platform.Row{"running": []any{op}}})
+				return
+			}
+		case "/1.0/instances":
+			if phase.Load() == 2 {
+				_ = json.NewEncoder(w).Encode(platform.Row{"metadata": []any{platform.Row{"name": r["incus_name"]}}})
+				return
+			}
+		case "/1.0/instances/" + platform.Text(r["incus_name"]):
+			_ = json.NewEncoder(w).Encode(platform.Row{"metadata": platform.Row{"name": r["incus_name"], "config": platform.Row{"volatile.uuid": "wrong-uuid"}}})
+			return
+		}
+		stuckNativeAbsent(w, req)
+	})
+	for i, reason := range []string{"offline", "active create", "different UUID", "late create"} {
+		phase.Store(int64(i))
+		reads.Store(0)
+		if err := runDelete(t.Context(), f.a, job); err == nil || f.instance(job.InstanceID)["deleted_at"] != nil {
+			t.Fatalf("cleanup accepted %s", reason)
+		}
+		ip, err := platform.Get(f.db, "ip_addresses", 1, false)
+		if err != nil || platform.Uint(ip["instance_id"]) != job.InstanceID {
+			t.Fatalf("address released during %s", reason)
+		}
+	}
+	phase.Store(4)
+	if err := runDelete(t.Context(), f.a, job); err != nil || f.instance(job.InstanceID)["deleted_at"] == nil {
+		t.Fatalf("confirmed absence blocked by missing historical ID: %v", err)
+	}
+}
+
 func TestMySQLStuckDeleteLostSubmissionFailsActionablyAndKnownOperationRecovers(t *testing.T) {
 	f, r, old := memberStuckDeleteFixture(t)
 	f.exec("UPDATE tasks SET status='unknown',lease_generation=2 WHERE id=?", old["id"])
@@ -342,7 +467,7 @@ func TestMySQLStuckDeleteDispatchFenceSerializesInflightCreate(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			out, err := admitStuckDelete(f.a, db, current)
+			out, err := admitStuckDelete(f.a, db, current, false)
 			if err == nil {
 				accepted <- out
 			}
@@ -389,6 +514,15 @@ func TestMySQLStuckDeleteDispatchFenceSerializesInflightCreate(t *testing.T) {
 }
 
 func TestMySQLMemberStuckDeleteRunningTargetReleasesGPUWithoutHostMetrics(t *testing.T) {
+	testRunningCleanup(t, false)
+}
+
+func TestMySQLStuckDeleteReconcileAfterLostMigrationExec(t *testing.T) {
+	testRunningCleanup(t, true)
+}
+
+func testRunningCleanup(t *testing.T, lostMigration bool) {
+	t.Helper()
 	f, r, old := memberStuckDeleteFixture(t)
 	f.exec("UPDATE tasks SET status='unknown',lease_generation=3 WHERE id=?", old["id"])
 	f.exec("UPDATE instances SET incus_uuid=NULL,observed_state='running',provisioning_state='unknown' WHERE id=?", r["id"])
@@ -445,6 +579,21 @@ func TestMySQLMemberStuckDeleteRunningTargetReleasesGPUWithoutHostMetrics(t *tes
 		}
 		_ = json.NewEncoder(w).Encode(platform.Row{"type": "sync", "metadata": metadata})
 	})
+	if lostMigration {
+		f.exec("UPDATE tasks SET task_type=?,phase='lan.guest' WHERE id=?", legacyMigrationTask, old["id"])
+		f.exec(`INSERT INTO task_steps(task_id,step_key,attempt,status,parameters_redacted,result_redacted)
+			VALUES(?,'lan.native',3,'unknown',JSON_OBJECT(),JSON_OBJECT('native_dispatch_fenced',true,'native_dispatch_started',true))`, old["id"])
+		f.exec(`INSERT INTO task_steps(task_id,step_key,attempt,status,parameters_redacted,result_redacted)
+			VALUES(?,'lan.guest',3,'unknown',JSON_OBJECT(),JSON_OBJECT('native_dispatch_fenced',true,'native_dispatch_started',true))`, old["id"])
+		f.exec("UPDATE ip_addresses SET status='bound',bound_at=NOW(6),reservation_task_id=NULL WHERE instance_id=?", r["id"])
+		f.exec("UPDATE ip_addresses SET status='quarantined',reservation_task_id=? WHERE id=2", old["id"])
+		f.exec(`INSERT INTO ip_addresses(network_pool_id,address_family,address,status)
+			VALUES(1,4,INET6_ATON('192.0.2.12'),'quarantined')`)
+		// An earlier force-stopped cleanup left a barrier, like a second
+		// delete following a force-stopped reconciliation.
+		f.exec(`INSERT INTO tasks(task_type,idempotency_scope,idempotency_key,user_id,node_id,instance_id,is_instance_mutation,status,error_code,parameters_redacted,result_redacted,finished_at)
+			VALUES('instance.delete','internal','prior-cleanup',2,1,?,0,'cancelled','task_force_stopped',JSON_OBJECT('cleanup_stuck',true),JSON_OBJECT('force_stop',JSON_OBJECT('instance_mutation_barrier',true)),NOW(6))`, r["id"])
+	}
 	h := newMemberCleanupHTTP(t, f)
 	path := fmt.Sprintf("/instances/%d", platform.Uint(r["id"]))
 	status, accepted := h.request(http.MethodDelete, path, jsonText(stuckDeleteBody(r)), fmt.Sprintf(`"rev-%d"`, platform.Uint(r["revision"])), "running-member-cleanup", h.csrf, h.server.URL)
@@ -452,7 +601,28 @@ func TestMySQLMemberStuckDeleteRunningTargetReleasesGPUWithoutHostMetrics(t *tes
 		t.Fatalf("authenticated running cleanup: %d %+v", status, accepted)
 	}
 	job := stuckDeleteClaim(t, f, platform.Uint(object(accepted["data"])["task_id"]))
-	if err := runDelete(t.Context(), f.a, job); err != nil {
+	if lostMigration {
+		f.exec("UPDATE tasks SET status='unknown',error_code='cleanup_native_submission_unknown',lease_owner=NULL,lease_until=NULL WHERE id=?", job.ID)
+		wrapper := retryStuckDelete(t, f, job)
+		if err := workerLease(f.a, f.db, wrapper); err == nil {
+			t.Fatal("unclaimed reconciliation bypassed the force-stop barrier")
+		}
+		if err := runReconcile(t.Context(), f.a, wrapper); err != nil {
+			t.Fatal(err)
+		}
+		held, err := platform.Get(f.db, "ip_addresses", 2, false)
+		if err != nil || platform.Text(held["status"]) != "available" || held["reservation_task_id"] != nil {
+			t.Fatalf("orphaned migration address: %+v %v", held, err)
+		}
+		other, err := platform.Get(f.db, "ip_addresses", 3, false)
+		if err != nil || platform.Text(other["status"]) != "quarantined" {
+			t.Fatalf("unrelated quarantine changed: %+v %v", other, err)
+		}
+		migration, err := platform.Get(f.db, "tasks", platform.Uint(old["id"]), false)
+		if err != nil || !platform.Bool(object(migration["result_redacted"])["lan_closed"]) {
+			t.Fatal("rollback window not closed")
+		}
+	} else if err := runDelete(t.Context(), f.a, job); err != nil {
 		t.Fatal(err)
 	}
 	var allocation platform.Row

@@ -30,6 +30,8 @@ func ReconcileForceStoppedTask(ctx context.Context, a *platform.App, job platfor
 		err = nodeInventoryJob(ctx, a, job)
 	case "network.validate":
 		err = networkRunValidation(ctx, a, job, true)
+	case macvlanCreateTask:
+		err = observeMacvlan(ctx, a, job, platform.Uint(source["id"]))
 	default:
 		return platform.Unknown(errors.New("force-stopped task has no safe catalog reconciler"))
 	}

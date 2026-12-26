@@ -24,7 +24,7 @@ func networkPrefix(r platform.Row) netip.Prefix {
 }
 func networkPublic(r platform.Row, pool bool) platform.Row {
 	if !pool {
-		out := platform.Public(r, "id", "node_id", "network_pool_id", "mode", "parent_interface", "incus_network_name", "project_name", "mtu", "status", "validation_status", "validated_at", "revision", "created_at", "updated_at")
+		out := platform.Public(r, "id", "node_id", "network_pool_id", "mode", "parent_interface", "host_interface", "incus_network_name", "create_task_id", "project_name", "mtu", "status", "validation_status", "validated_at", "revision", "created_at", "updated_at")
 		out["validation_details"] = jsonValue(r["validation_details"])
 		return out
 	}
@@ -47,7 +47,7 @@ func ValidateNetworkOption(db *gorm.DB, id uint64, instanceType string) (platfor
 		return nil, networkError("不支持的实例类型，请使用 container 或 virtual-machine。")
 	}
 	var rows []platform.Row
-	q := db.Table("node_network_bindings b").Select("b.*").Joins("JOIN network_pools p ON p.id=b.network_pool_id").Where("b.id=? AND b.status='active' AND b.validation_status='verified' AND p.status='active'", id)
+	q := db.Table("node_network_bindings b").Select("b.*").Joins("JOIN network_pools p ON p.id=b.network_pool_id").Where("b.id=? AND b.status='active' AND p.status='active'", id)
 	if instanceType == "virtual-machine" {
 		q = q.Where("b.mode <> 'macvlan'")
 	}
@@ -55,19 +55,23 @@ func ValidateNetworkOption(db *gorm.DB, id uint64, instanceType string) (platfor
 		return nil, platform.WrapDB(err)
 	}
 	if len(rows) != 1 {
-		return nil, platform.E(409, "network_unavailable", "网络选项未启用、未通过验证，或不支持所选实例类型，请重新选择或联系管理员验证。")
+		return nil, platform.E(409, "network_unavailable", "网络选项未启用或不支持所选实例类型，请重新选择或联系管理员。")
 	}
 	return rows[0], nil
 }
 func registerNetworks(a *platform.App, user, admin *gin.RouterGroup) {
+	admin.DELETE("/node-network-bindings/:id", platform.Handle(deleteNetworkRecord(a, "node_network_bindings", checkBindingDeletion)))
+	admin.DELETE("/network-pools/:id", platform.Handle(deleteNetworkRecord(a, "network_pools", clearUnusedPool)))
 	a.RegisterJob("network.validate", networkValidateJob)
 	a.RegisterReconciler("network.validate", networkReconcileJob)
+	a.RegisterJob(macvlanCreateTask, createMacvlan)
+	a.RegisterReconciler(macvlanCreateTask, reconcileMacvlan)
 	user.GET("/catalog/network-options", platform.Handle(func(c *gin.Context) (any, error) {
 		typ := c.Query("instance_type")
 		if typ != "container" && typ != "virtual-machine" {
 			return nil, networkError("请指定有效的 instance_type：container 或 virtual-machine。")
 		}
-		q := platform.DB(c, a).Table("node_network_bindings b").Select("b.id,b.node_id,b.mode,b.project_name,b.created_at").Joins("JOIN network_pools p ON p.id=b.network_pool_id").Where("p.status='active' AND b.status='active' AND b.validation_status='verified'")
+		q := platform.DB(c, a).Table("node_network_bindings b").Select("b.id,b.node_id,b.mode,b.project_name,b.created_at").Joins("JOIN network_pools p ON p.id=b.network_pool_id").Where("p.status='active' AND b.status='active'")
 		if s := c.Query("node_id"); s != "" {
 			node, e := platform.IDString(s)
 			if e != nil {

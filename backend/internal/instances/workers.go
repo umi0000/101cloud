@@ -559,8 +559,8 @@ func workerNetwork(ctx context.Context, a *platform.App, r platform.Row) (platfo
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if platform.Uint(binding["node_id"]) != platform.Uint(r["node_id"]) || platform.Text(binding["project_name"]) != platform.Text(r["project_name"]) || platform.Text(binding["status"]) != "active" || platform.Text(binding["validation_status"]) != "verified" {
-		return nil, nil, nil, platform.E(409, "configuration_conflict", "已批准的网络绑定已变更或未验证，请管理员重新核对节点网络配置。")
+	if platform.Uint(binding["node_id"]) != platform.Uint(r["node_id"]) || platform.Text(binding["project_name"]) != platform.Text(r["project_name"]) || platform.Text(binding["status"]) != "active" {
+		return nil, nil, nil, platform.E(409, "configuration_conflict", "已批准的网络绑定已变更或停用，请管理员重新核对节点网络配置。")
 	}
 	return ips[0], binding, pool, nil
 }
@@ -572,11 +572,59 @@ func workerIP(v any) (string, error) {
 	}
 	return ip.String(), nil
 }
-func workerNoNAT(ctx context.Context, a *platform.App, node uint64, project string, binding platform.Row) error {
+func managedMacvlan(b platform.Row) bool {
+	return platform.Text(b["mode"]) == "macvlan" && platform.Text(b["incus_network_name"]) != ""
+}
+
+// The writable device must reference only the preset. Incus can additionally
+// resolve its parent, type and MTU in expanded_devices; never PUT those back.
+func managedMacvlanNIC(nic, b platform.Row, expanded bool) bool {
+	if nic["type"] != "nic" || nic["network"] != platform.Text(b["incus_network_name"]) {
+		return false
+	}
+	for key, value := range nic {
+		switch key {
+		case "type", "name", "network", "hwaddr":
+		case "parent":
+			if !expanded || value != platform.Text(b["parent_interface"]) {
+				return false
+			}
+		case "nictype":
+			if !expanded || value != "macvlan" {
+				return false
+			}
+		case "mtu":
+			if !expanded || platform.Text(value) != platform.Text(b["mtu"]) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func managedMacvlanDevices(native, binding platform.Row, key, name string) bool {
+	local := object(object(native["devices"])[key])
+	if local["name"] != name || !managedMacvlanNIC(local, binding, false) {
+		return false
+	}
+	expanded := object(native["expanded_devices"])
+	if len(expanded) == 0 {
+		return true
+	}
+	nic := object(expanded[key])
+	return nic["name"] == name && managedMacvlanNIC(nic, binding, true)
+}
+
+func workerCheckNetwork(ctx context.Context, a *platform.App, node uint64, binding platform.Row) error {
+	if managedMacvlan(binding) {
+		return catalog.CheckMacvlanNetwork(ctx, a, node, binding)
+	}
 	if platform.Text(binding["mode"]) != "managed_bridge" {
 		return nil
 	}
-	path := "/1.0/networks/" + url.PathEscape(platform.Text(binding["incus_network_name"])) + "?project=" + url.QueryEscape(project)
+	path := "/1.0/networks/" + url.PathEscape(platform.Text(binding["incus_network_name"])) + "?project=" + url.QueryEscape(platform.Text(binding["project_name"]))
 	v, err := a.Agent(ctx, node, http.MethodGet, path, nil)
 	if err != nil {
 		return err
@@ -593,29 +641,32 @@ func workerNoNAT(ctx context.Context, a *platform.App, node uint64, project stri
 	}
 	return nil
 }
-func workerCreateBody(ctx context.Context, a *platform.App, r platform.Row) (platform.Row, error) {
+func workerCreateBody(ctx context.Context, a *platform.App, r platform.Row) (platform.Row, platform.Row, error) {
 	ip, binding, pool, err := workerNetwork(ctx, a, r)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if err = workerNoNAT(ctx, a, platform.Uint(r["node_id"]), platform.Text(r["project_name"]), binding); err != nil {
-		return nil, err
+	if err = workerCheckNetwork(ctx, a, platform.Uint(r["node_id"]), binding); err != nil {
+		return nil, nil, err
 	}
 	address, err := workerIP(ip["address"])
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if platform.Text(r["image_type"]) == "virtual-machine" && platform.Text(binding["mode"]) == "macvlan" {
-		return nil, platform.E(409, "configuration_conflict", "当前 macvlan 网络不支持虚拟机，请选择已批准的桥接网络。")
+		return nil, nil, platform.E(409, "configuration_conflict", "当前 macvlan 网络不支持虚拟机，请选择已批准的桥接网络。")
 	}
 	nic := platform.Row{"type": "nic", "name": "eth0"}
+	preset := managedMacvlan(binding)
 	switch platform.Text(binding["mode"]) {
-	case "bridge", "macvlan":
-		nic["nictype"] = "macvlan"
-		if platform.Text(binding["mode"]) == "bridge" {
-			nic["nictype"] = "bridged"
+	case "bridge":
+		nic["nictype"], nic["parent"] = "bridged", platform.Text(binding["parent_interface"])
+	case "macvlan":
+		if preset {
+			nic["network"] = platform.Text(binding["incus_network_name"])
+		} else {
+			nic["nictype"], nic["parent"] = "macvlan", platform.Text(binding["parent_interface"])
 		}
-		nic["parent"] = platform.Text(binding["parent_interface"])
 	case "managed_bridge":
 		nic["network"] = platform.Text(binding["incus_network_name"])
 		if platform.Uint(ip["address_family"]) == 4 {
@@ -624,16 +675,16 @@ func workerCreateBody(ctx context.Context, a *platform.App, r platform.Row) (pla
 			nic["ipv6.address"] = address
 		}
 	default:
-		return nil, platform.E(409, "configuration_conflict", "当前批准的网络模式不受支持，请管理员检查网络绑定。")
+		return nil, nil, platform.E(409, "configuration_conflict", "当前批准的网络模式不受支持，请管理员检查网络绑定。")
 	}
-	if mtu := platform.Uint(binding["mtu"]); mtu != 0 {
+	if mtu := platform.Uint(binding["mtu"]); mtu != 0 && !preset {
 		nic["mtu"] = strconv.FormatUint(mtu, 10)
 	}
 	eth := platform.Row{"dhcp4": false, "dhcp6": false, "addresses": []string{address + "/" + platform.Text(pool["prefix_length"])}}
 	if platform.Text(pool["gateway"]) != "" {
 		gateway, e := workerIP(pool["gateway"])
 		if e != nil {
-			return nil, e
+			return nil, nil, e
 		}
 		dest := "0.0.0.0/0"
 		if platform.Uint(ip["address_family"]) == 6 {
@@ -643,7 +694,7 @@ func workerCreateBody(ctx context.Context, a *platform.App, r platform.Row) (pla
 	}
 	var dns []string
 	if err = json.Unmarshal([]byte(platform.Text(pool["dns_servers"])), &dns); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	eth["nameservers"] = platform.Row{"addresses": dns}
 	network := jsonText(platform.Row{"version": 2, "ethernets": platform.Row{"eth0": eth}})
@@ -651,7 +702,7 @@ func workerCreateBody(ctx context.Context, a *platform.App, r platform.Row) (pla
 	if platform.Text(r["login_config_ciphertext"]) != "" || platform.Bool(object(object(r["incus_config_snapshot"])["creation"])["cloud_init_capable"]) {
 		data, e := loginUserData(a, r)
 		if e != nil {
-			return nil, e
+			return nil, nil, e
 		}
 		cfg["cloud-init.user-data"] = data
 	}
@@ -661,10 +712,10 @@ func workerCreateBody(ctx context.Context, a *platform.App, r platform.Row) (pla
 	}
 	var allocations int64
 	if err = a.DB.WithContext(ctx).Table("gpu_allocations").Where("instance_id = ? AND active_slot = 1", r["id"]).Count(&allocations).Error; err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if allocations > 0 && platform.Text(r["image_type"]) != "container" {
-		return nil, platform.E(409, "configuration_conflict", "GPU 仅支持容器实例，请管理员核对实例类型与 GPU 申请。")
+		return nil, nil, platform.E(409, "configuration_conflict", "GPU 仅支持容器实例，请管理员核对实例类型与 GPU 申请。")
 	}
 	// Only admission's frozen creation capability may prepare a zero-GPU
 	// container; recovery must not consult mutable image catalog metadata.
@@ -675,10 +726,10 @@ func workerCreateBody(ctx context.Context, a *platform.App, r platform.Row) (pla
 	}
 	fingerprint := workerFingerprint(r["image_fingerprint"])
 	if fingerprint == "" {
-		return nil, platform.E(409, "configuration_conflict", "实例缺少已固定的镜像指纹，请管理员重新核对镜像配置。")
+		return nil, nil, platform.E(409, "configuration_conflict", "实例缺少已固定的镜像指纹，请管理员重新核对镜像配置。")
 	}
 	source := platform.Row{"type": "image", "fingerprint": fingerprint}
-	return platform.Row{"name": platform.Text(r["incus_name"]), "type": platform.Text(r["image_type"]), "architecture": platform.Text(r["architecture"]), "profiles": []string{}, "config": cfg, "devices": platform.Row{"root": platform.Row{"type": "disk", "path": "/", "pool": platform.Text(r["storage_pool"]), "size": platform.Text(r["disk_bytes"])}, "eth0": nic}, "source": source}, nil
+	return platform.Row{"name": platform.Text(r["incus_name"]), "type": platform.Text(r["image_type"]), "architecture": platform.Text(r["architecture"]), "profiles": []string{}, "config": cfg, "devices": platform.Row{"root": platform.Row{"type": "disk", "path": "/", "pool": platform.Text(r["storage_pool"]), "size": platform.Text(r["disk_bytes"])}, "eth0": nic}, "source": source}, binding, nil
 }
 func runCreateWork(ctx context.Context, a *platform.App, j platform.Job) error {
 	r, err := workerInstance(ctx, a, j)
@@ -701,7 +752,7 @@ func runCreateWork(ctx context.Context, a *platform.App, j platform.Job) error {
 			}
 		}
 	}
-	body, err := workerCreateBody(ctx, a, r)
+	body, binding, err := workerCreateBody(ctx, a, r)
 	if err != nil {
 		if prior == nil {
 			return workerCreatePreflightFailed(ctx, a, j, r, err)
@@ -756,7 +807,7 @@ func runCreateWork(ctx context.Context, a *platform.App, j platform.Job) error {
 	if !workerResourcesMatch(m, platform.Uint(r["vcpus"]), platform.Text(r["memory_bytes"]), platform.Text(r["disk_bytes"])) || !securityValid || len(rows(m["profiles"])) != 0 {
 		return workerUnknown(ctx, a, j, r, confirmedCreationFailure(platform.EDetails(409, "creation_configuration_invalid", "创建结果的资源或安全配置不符合批准配置，实例未交付，将安全回收。", platform.Row{"reason": "resources_or_security_mismatch"})))
 	}
-	if err = workerCreatedDevices(m, body); err != nil {
+	if err = workerCreatedDevices(m, body, binding); err != nil {
 		return workerUnknown(ctx, a, j, r, confirmedCreationFailure(platform.EDetails(409, "creation_configuration_invalid", "创建结果的设备不符合批准配置，实例未交付，将安全回收。", platform.Row{"reason": "device_configuration_mismatch"})))
 	}
 	r["incus_uuid"] = cfg["volatile.uuid"]
@@ -1490,7 +1541,12 @@ func runDelete(ctx context.Context, a *platform.App, j platform.Job) error {
 		return err
 	}
 	cleanup := platform.Bool(p["cleanup_stuck"])
-	if cleanup {
+	inventoryOnly := cleanup && platform.Bool(p["admin_inventory_cleanup"])
+	if inventoryOnly {
+		if err = checkProjectOperations(ctx, a, j, r, true); err != nil {
+			return workerUnknown(ctx, a, j, r, err)
+		}
+	} else if cleanup {
 		preflightAbsent, preflightErr := workerDeleteAbsent(ctx, a, r, true)
 		if preflightErr != nil {
 			return workerUnknown(ctx, a, j, r, preflightErr)
@@ -1508,7 +1564,7 @@ func runDelete(ctx context.Context, a *platform.App, j platform.Job) error {
 	if err != nil {
 		return err
 	}
-	absent, err := workerDeleteAbsent(ctx, a, r, cleanup)
+	absent, err := workerDeleteAbsent(ctx, a, r, cleanup && !inventoryOnly)
 	if err != nil {
 		return workerUnknown(ctx, a, j, r, err)
 	}
@@ -1517,7 +1573,7 @@ func runDelete(ctx context.Context, a *platform.App, j platform.Job) error {
 	}
 	if !absent {
 		if _, _, err = workerObserve(ctx, a, r); err != nil {
-			if !cleanup || !nativeMissing(err) {
+			if !cleanup || inventoryOnly || !nativeMissing(err) {
 				return workerUnknown(ctx, a, j, r, err)
 			}
 			absent, err = workerDeleteAbsent(ctx, a, r, true)
@@ -1556,14 +1612,19 @@ func runDelete(ctx context.Context, a *platform.App, j platform.Job) error {
 				return nil, errors.New("native deletion requires a freshly confirmed stopped instance")
 			}
 			return a.Agent(platform.WithTaskDispatch(ctx, j, "delete.native"), j.NodeID, http.MethodDelete, workerPath(r, ""), nil)
-		}, func() (bool, error) { return workerDeleteAbsent(ctx, a, r, cleanup) })
+		}, func() (bool, error) { return workerDeleteAbsent(ctx, a, r, cleanup && !inventoryOnly) })
 		if err != nil {
 			return workerUnknown(ctx, a, j, r, err)
 		}
 	} else if err = a.Step(ctx, j, "delete.native", "", "succeeded"); err != nil {
 		return workerUnknown(ctx, a, j, r, err)
 	}
-	absent, err = workerDeleteAbsent(ctx, a, r, cleanup)
+	if inventoryOnly {
+		if err = checkProjectOperations(ctx, a, j, r, true); err != nil {
+			return workerUnknown(ctx, a, j, r, err)
+		}
+	}
+	absent, err = workerDeleteAbsent(ctx, a, r, cleanup && !inventoryOnly)
 	if err != nil || !absent {
 		if err == nil {
 			err = errors.New("deleted instance is still present")
@@ -1605,6 +1666,9 @@ func runDelete(ctx context.Context, a *platform.App, j platform.Job) error {
 			return e
 		}
 		if e = db.Table("ip_addresses").Where("instance_id = ?", j.InstanceID).Updates(platform.Row{"status": "available", "node_id": nil, "node_network_binding_id": nil, "instance_id": nil, "reservation_task_id": nil, "reserved_at": nil, "reservation_expires_at": nil, "bound_at": nil, "revision": gorm.Expr("revision + 1")}).Error; e != nil {
+			return e
+		}
+		if e = releaseDeletedLANHolds(db, j.InstanceID); e != nil {
 			return e
 		}
 		return db.Table("instances").Where("id = ?", j.InstanceID).Updates(platform.Row{"desired_state": "deleted", "observed_state": "deleted", "provisioning_state": "deleted", "deleted_at": now, "observed_at": now, "revision": gorm.Expr("revision + 1")}).Error
@@ -1860,7 +1924,7 @@ func runImport(ctx context.Context, a *platform.App, j platform.Job) error {
 	if err != nil {
 		return err
 	}
-	if platform.Uint(binding["node_id"]) != j.NodeID || platform.Text(binding["status"]) != "active" || platform.Text(binding["validation_status"]) != "verified" {
+	if platform.Uint(binding["node_id"]) != j.NodeID || platform.Text(binding["status"]) != "active" {
 		return errors.New("import binding is not approved on this node")
 	}
 	project := platform.Text(binding["project_name"])
@@ -2225,6 +2289,15 @@ func runReconcile(ctx context.Context, a *platform.App, j platform.Job) error {
 	case "instance.resize":
 		err = runResize(ctx, a, original)
 	case "instance.delete":
+		// Only a fresh, fully confirmed administrator delete may upgrade an
+		// older cleanup. A generic reconciliation cannot grant this authority.
+		if platform.Bool(p["admin_inventory_cleanup"]) {
+			params := object(source["parameters_redacted"])
+			if platform.Bool(params["cleanup_stuck"]) {
+				params["admin_inventory_cleanup"] = true
+				original.Parameters = json.RawMessage(jsonText(params))
+			}
+		}
 		err = runDelete(ctx, a, original)
 	case "instance.gpu":
 		err = runGPU(ctx, a, original)
@@ -2274,10 +2347,10 @@ func workerImportNetwork(ctx context.Context, a *platform.App, nodeID uint64, sp
 	if err != nil {
 		return err
 	}
-	if platform.Uint(binding["node_id"]) != nodeID || platform.Text(binding["project_name"]) != project || platform.Text(binding["status"]) != "active" || platform.Text(binding["validation_status"]) != "verified" {
+	if platform.Uint(binding["node_id"]) != nodeID || platform.Text(binding["project_name"]) != project || platform.Text(binding["status"]) != "active" {
 		return errors.New("native project or network differs from approval")
 	}
-	if err = workerNoNAT(ctx, a, nodeID, project, binding); err != nil {
+	if err = workerCheckNetwork(ctx, a, nodeID, binding); err != nil {
 		return err
 	}
 	pool, err := platform.Get(a.DB.WithContext(ctx), "network_pools", platform.Uint(binding["network_pool_id"]), false)
@@ -2323,12 +2396,18 @@ func workerImportNetwork(ctx context.Context, a *platform.App, nodeID uint64, sp
 	if len(devices) == 0 {
 		devices = object(native["devices"])
 	}
-	for _, raw := range devices {
+	for key, raw := range devices {
 		d := object(raw)
 		if platform.Text(d["type"]) == "disk" && platform.Text(d["pool"]) != platform.Text(n["default_storage_pool"]) {
 			return errors.New("native root storage pool differs from approval")
 		}
 		if platform.Text(d["type"]) != "nic" {
+			continue
+		}
+		if managedMacvlan(binding) {
+			if !managedMacvlanDevices(native, binding, key, platform.Text(d["name"])) {
+				return errors.New("native macvlan preset differs from approval")
+			}
 			continue
 		}
 		switch platform.Text(binding["mode"]) {
@@ -2539,7 +2618,7 @@ func workerLateStop(ctx context.Context, a *platform.App, j platform.Job, r plat
 	return errors.New("late running state recorded and guarded control stop queued")
 }
 
-func workerCreatedDevices(native, requested platform.Row) error {
+func workerCreatedDevices(native, requested, binding platform.Row) error {
 	cfg := object(native["expanded_config"])
 	if len(cfg) == 0 {
 		cfg = object(native["config"])
@@ -2568,6 +2647,12 @@ func workerCreatedDevices(native, requested platform.Row) error {
 	expected := object(requested["devices"])
 	for name, raw := range expected {
 		want := object(raw)
+		if want["type"] == "nic" && managedMacvlan(binding) {
+			if !managedMacvlanDevices(native, binding, name, platform.Text(want["name"])) {
+				return errors.New("created macvlan preset differs from approval")
+			}
+			continue
+		}
 		actual := object(devices[name])
 		if len(actual) == 0 {
 			return errors.New("created approved device is missing")
@@ -2669,8 +2754,5 @@ func workerLease(a *platform.App, db *gorm.DB, j platform.Job) error {
 	if platform.Uint(task["lease_generation"]) != j.LeaseGeneration || platform.Text(task["status"]) != "running" || !platform.Stamp(task["lease_until"]).After(a.Time()) || platform.Uint(task["user_id"]) != j.UserID || platform.Uint(task["node_id"]) != j.NodeID {
 		return errors.New("worker lease no longer authorizes resource state writes")
 	}
-	if !platform.TaskCanResolveMutationBarrier(task) {
-		return platform.TaskMutationBarrier(db, platform.Uint(task["instance_id"]))
-	}
-	return nil
+	return platform.CheckWorkerMutationBarrier(db, task)
 }

@@ -122,7 +122,7 @@ func TestIPDefaultRouteInvalidRowsDoNotInventGateways(t *testing.T) {
 }
 
 func TestIPDefaultRouteJSONBoundaries(t *testing.T) {
-	for _, data := range []string{"", "null", "{}", "[", "[] []", "[] garbage", `[{"dst":"default","dev":7}]`, strings.Repeat(" ", maxNetworkRouteOutputBytes+1)} {
+	for _, data := range []string{"", "null", "{}", "[", "[] []", "[] garbage", `[{"dst":"default","dev":7}]`, strings.Repeat(" ", maxIPOutputBytes+1)} {
 		got, errs := parseIPDefaultRoutes([]byte(data), "ipv4")
 		if len(got) != 0 || len(errs) == 0 {
 			t.Errorf("accepted invalid JSON of length %d: %#v, %v", len(data), got, errs)
@@ -199,11 +199,11 @@ func TestIPRouteCommandCancellationAndUnavailableBinary(t *testing.T) {
 	}
 }
 
-func TestIPRouteOutputCombinedBound(t *testing.T) {
-	output := &networkRouteOutput{}
-	stdout := networkRouteOutputWriter{output: output}
-	stderr := networkRouteOutputWriter{output: output, stderr: true}
-	if n, err := stdout.Write([]byte(strings.Repeat("x", maxNetworkRouteOutputBytes-3))); err != nil || n != maxNetworkRouteOutputBytes-3 {
+func TestIPOutputCombinedBound(t *testing.T) {
+	output := &ipOutput{}
+	stdout := ipOutputWriter{output: output}
+	stderr := ipOutputWriter{output: output, stderr: true}
+	if n, err := stdout.Write([]byte(strings.Repeat("x", maxIPOutputBytes-3))); err != nil || n != maxIPOutputBytes-3 {
 		t.Fatalf("valid bounded output rejected: %d, %v", n, err)
 	}
 	if n, err := stderr.Write([]byte("err")); err != nil || n != 3 {
@@ -212,7 +212,7 @@ func TestIPRouteOutputCombinedBound(t *testing.T) {
 	if n, err := stdout.Write([]byte("overflow")); err == nil || n != 0 || !output.exceeded {
 		t.Fatalf("combined stdout/stderr limit not enforced: %d, %v", n, err)
 	}
-	if output.stdout.Len()+output.stderr.Len() != maxNetworkRouteOutputBytes {
+	if output.stdout.Len()+output.stderr.Len() != maxIPOutputBytes {
 		t.Fatal("output exceeded the combined byte bound")
 	}
 }

@@ -25,7 +25,8 @@ func main() {
 	}
 }
 func run() error {
-	command, configPath, err := commandConfig(os.Args[1:])
+	opts, err := commandConfig(os.Args[1:])
+	command, configPath := opts.command, opts.path
 	if err != nil {
 		return err
 	}

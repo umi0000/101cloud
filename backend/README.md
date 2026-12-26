@@ -4,6 +4,21 @@
 
 后端自身提供 **HTTP**，默认 `127.0.0.1:8080`。浏览器入口的 HTTPS 交给 Nginx/Caddy；Host Agent 仍使用独立的 HTTPS 和证书指纹认证。当前不提供 NAT 或端口映射。
 
+在「网络与 IP」清理配错的网络时，先删除对应的节点网络绑定，再删除地址池。删除绑定不需要验证通过，不修改宿主机或 Incus 网络。套餐引用、已分配地址、迁移保留或未结束的验证会阻止删除绑定。删除地址池会同时删除空闲地址库存；仍有绑定或非空闲地址时不能删除。
+
+## macvlan 父网卡与宿主机通信网卡
+
+在「网络与 IP → 节点网络绑定」选择 macvlan。例如宿主机使用 `macvlan0@enp14s0`（bridge 模式）且 IP 配置在 `macvlan0` 时，**容器父网卡填 `enp14s0`，宿主机通信网卡填 `macvlan0`**。通信网卡无需出现在 Incus 网络列表中。面板通过 Agent 的 Linux 接口库存核对父子关系、模式和网段。留空时优先选择唯一匹配的 bridge 子接口，否则使用有直连地址的父网卡；多个匹配项需明确指定。现有绑定可单独修改通信网卡，清除旧验证结果但不改变启停状态或容器网卡。父网卡填错的未使用绑定需删除后重新登记。
+
+默认直连，不创建 Incus 网络。通信网卡用于节点网络绑定的手动验证。此功能不创建 Linux 接口，不修改宿主机路由、DNS 或 systemd-networkd 配置。
+
+新建容器如需使用网络预设，可勾选「创建 Incus 托管网络」并输入独立的名称（例如 `101cloud-lan`）。这会在指定项目创建 macvlan 预设，不创建 NAT 网桥或 DHCP 服务。创建任务成功后再启用绑定。遇到同名网络不接管、不覆盖；结果不明先在任务页请求核对，不重新下发。删除面板绑定不会删除 Incus 网络。
+
+升级顺序：先更新并验证 Host Agent 的接口库存，再停服备份业务库并运行新版面板的 `migrate`，最后启动新版面板。已有绑定的通信网卡默认自动选择，旧 Agent 无法证明 macvlan 父子关系时请先升级。
+
+强制清理若因客机初始化或迁移脚本缺少 Incus 操作编号而卡住，可在实例详情重新确认「强制清理删除」，或在任务页对原清理任务点「请求核对」。两种入口都会对结果未知的原任务发起核对，已有核对在排队或执行时直接复用。**协调可能真正关机并删除磁盘**。管理员在实例详情明确确认强制清理后，面板按 Incus 当前项目的操作和实例清单处理，不再要求补齐历史操作编号。节点不可达、身份冲突或目标仍有在途操作时不释放资源。成员强制清理仍保留原有历史派发检查。确认实例已回收后，面板同时释放属于该实例的迁移保留地址并关闭相应回退窗口。
+
+
 ## 启动失败与非预期停机
 
 依赖 NVIDIA runtime 的容器在原生创建及启停流程的启动前检查节点驱动就绪情况，即使配置为 0 张 GPU 也检查。驱动库不匹配、探测超时或不可用分别提示；普通 CPU 容器不受影响。程序不改宿主机驱动、升级策略或电源状态。
@@ -557,7 +572,7 @@ curl -f https://cloud.example.com/api/v1/health/ready
 2. 导入Agent endpoint、Token和证书指纹，显式选择节点metrics_policy_id（metrics通用ID），探测后启用节点。
 3. 在产品目录登记镜像和初始化模板（如需）。镜像按节点/项目配置架构、完整指纹、cloud-init和GPU兼容性，支持批量节点：local只验证已有本地镜像，remote通过所选节点发现真实官方目录并异步拉取。跟踪返回的逐节点image.prepare任务，只有ready配置才能用于该节点创建/导入；登记成功不代表下载完成。
 4. GPU只配置共享名额和可用状态，不绑定价格；共享名额不保证显存隔离或算力。GPU价格由实例冻结的套餐gpu-pricing绑定决定，同型号可用不同套餐价格，历史分配不重定价。
-5. 登记局域网 IP 池和地址（池名称全局唯一），绑定现有 bridge 或适用的 macvlan，验证后启用。没有 NAT 或端口映射。实例所在节点由所选网络绑定决定，直接下发自定义实例时须指定 node_id。
+5. 登记局域网 IP 池和地址（池名称全局唯一），绑定现有 bridge 或适用的 macvlan，可直接启用或先验证再启用。手动启用不代表网络可达，请自行核对接口、地址冲突和 DHCP 范围。没有 NAT 或端口映射。实例所在节点由所选网络绑定决定，直接下发自定义实例时须指定 node_id。
 
 镜像源管理接口为 `GET /api/v1/admin/image-sources`、`GET /api/v1/admin/nodes/{id}/remote-images?source_id=images`；仅固定可信HTTPS源images（Ubuntu OS同样从该真实目录选择，不支持Canonical Cloud专用格式）。`POST /api/v1/admin/images` 接收 `{code?,version?,instance_type,source_type,properties,nodes:[{node_id,project_name,architecture,fingerprint,cloud_init,gpu_ready,source_id?,variant?,properties?}]}`，返回201 Image及`nodes[].task_id`。查看 `GET /api/v1/admin/images/{id}/nodes`，用带If-Match的 `POST /api/v1/admin/images/{id}/nodes` 批量管理配置，后者返回202及`{image_id,tasks}`。选择实例镜像时传 `GET /api/v1/catalog/images?node_id=...&project_name=...`，只列该节点/项目ready配置；project_name可选但须同时指定node_id，省略则为节点默认项目。GPU-ready为人工兼容性断言，不安装驱动。
 

@@ -1137,7 +1137,7 @@
         "tags": [
           "admin"
         ],
-        "description": "Administrator required. ",
+        "description": "Administrator required. Entries in data.resources.network_interfaces may include string fields macvlan_parent (Linux parent interface name) and macvlan_mode (such as bridge) when observed by the Agent. Missing metadata is not evidence of a link relationship.",
         "parameters": [
           {
             "in": "path",
@@ -1337,7 +1337,7 @@
                         "items": {
                           "type": "array",
                           "items": {
-                            "type": "object"
+                            "$ref": "#/components/schemas/NetworkBindingView"
                           }
                         },
                         "next_cursor": {
@@ -1380,7 +1380,7 @@
         "tags": [
           "admin"
         ],
-        "description": "Administrator required. ",
+        "description": "Administrator required. Creates a disabled binding. For macvlan only, create_incus_network=true enqueues a network.macvlan_create task. 201 confirms registration, not Incus creation. Enable only after successful creation; deleting the binding does not delete a native network.",
         "parameters": [
           {
             "in": "header",
@@ -1410,7 +1410,7 @@
                   "type": "object",
                   "properties": {
                     "data": {
-                      "description": "The domain object and fields are defined in \u540e\u7aef\u63a5\u53e3\u6587\u6863.md for this operation."
+                      "$ref": "#/components/schemas/NetworkBindingView"
                     },
                     "request_id": {
                       "type": "string"
@@ -1442,6 +1442,21 @@
       }
     },
     "/admin/node-network-bindings/{id}": {
+      "delete": {
+        "operationId": "delete_admin_node_network_bindings_id",
+        "tags": ["admin"],
+        "description": "Administrator required. Remove only the panel binding. Returns 409 if a plan, address, migration or unfinished validation still uses it. No host or Incus changes.",
+        "parameters": [
+          {"in":"path","name":"id","required":true,"schema":{"type":"string","pattern":"^[1-9][0-9]*$"}},
+          {"in":"header","name":"X-CSRF-Token","required":true,"schema":{"type":"string"}},
+          {"in":"header","name":"Idempotency-Key","required":true,"schema":{"type":"string","minLength":1,"maxLength":128}},
+          {"in":"header","name":"If-Match","required":true,"schema":{"type":"string","pattern":"^\"rev-[0-9]+\"$"}}
+        ],
+        "responses": {
+          "204": {"description":"Binding deleted"},
+          "default": {"$ref":"#/components/responses/ApiError"}
+        }
+      },
       "get": {
         "operationId": "get_admin_node_network_bindings_id",
         "tags": [
@@ -1468,7 +1483,7 @@
                   "type": "object",
                   "properties": {
                     "data": {
-                      "description": "The domain object and fields are defined in \u540e\u7aef\u63a5\u53e3\u6587\u6863.md for this operation."
+                      "$ref": "#/components/schemas/NetworkBindingView"
                     },
                     "request_id": {
                       "type": "string"
@@ -1493,7 +1508,7 @@
         "tags": [
           "admin"
         ],
-        "description": "Administrator required. ",
+        "description": "Administrator required. Enable only for active pools and completed managed creation. Validation remains optional. Alternatively set only host_interface (macvlan only, empty string resets to automatic); this resets validation, not enabled status or the container parent.",
         "parameters": [
           {
             "in": "path",
@@ -1531,7 +1546,7 @@
                   "type": "object",
                   "properties": {
                     "data": {
-                      "description": "The domain object and fields are defined in \u540e\u7aef\u63a5\u53e3\u6587\u6863.md for this operation."
+                      "$ref": "#/components/schemas/NetworkBindingView"
                     },
                     "request_id": {
                       "type": "string"
@@ -1557,17 +1572,10 @@
               "schema": {
                 "type": "object",
                 "properties": {
-                  "status": {
-                    "type": "string",
-                    "enum": [
-                      "active",
-                      "disabled"
-                    ]
-                  }
+                  "host_interface": {"type":"string","maxLength":15},
+                  "status": {"type":"string","enum":["active","disabled"]}
                 },
-                "required": [
-                  "status"
-                ],
+                "oneOf": [{"required":["status"]},{"required":["host_interface"]}],
                 "additionalProperties": false
               }
             }
@@ -1719,6 +1727,21 @@
       }
     },
     "/admin/network-pools/{id}": {
+      "delete": {
+        "operationId": "delete_admin_network_pools_id",
+        "tags": ["admin"],
+        "description": "Administrator required. Atomically delete the pool and its available addresses. Returns 409 for remaining node bindings or non-available addresses.",
+        "parameters": [
+          {"in":"path","name":"id","required":true,"schema":{"type":"string","pattern":"^[1-9][0-9]*$"}},
+          {"in":"header","name":"X-CSRF-Token","required":true,"schema":{"type":"string"}},
+          {"in":"header","name":"Idempotency-Key","required":true,"schema":{"type":"string","minLength":1,"maxLength":128}},
+          {"in":"header","name":"If-Match","required":true,"schema":{"type":"string","pattern":"^\"rev-[0-9]+\"$"}}
+        ],
+        "responses": {
+          "204": {"description":"Pool and idle inventory deleted"},
+          "default": {"$ref":"#/components/responses/ApiError"}
+        }
+      },
       "get": {
         "operationId": "get_admin_network_pools_id",
         "tags": [
@@ -2301,7 +2324,7 @@
         "tags": [
           "admin"
         ],
-        "description": "Administrator deletion requires exact confirm_name and delete_data:true. Normal deletion keeps ready/fresh state gates and strict post-delete GPU evidence (see Task.phase); manual GPU detachment is not required when the target is absent and observed shared ownership is fully explained by other instances. This is target reservation release, not a claim that another owner's CUDA memory was reclaimed or the physical card is idle. Explicit cleanup_stuck:true additionally requires mode:force and confirm_data_loss_risk:true; it may take over busy/pending/unknown/stale instances, durably revoke old task leases and reuse an active cleanup task. Known native operations must reach terminal state before authoritative target absence; initially absent is success without stop/delete or host-wide GPU metrics. Matching native UUID/ownership is required for present guests. Resources and billing reservations are released once while preserving a deleted_at tombstone, historical charges and audit. Offline/403/timeouts are not absence; unresolved lost operation identity remains unknown with cleanup_native_submission_unknown and recovery guidance.",
+        "description": "Administrator deletion requires exact confirm_name and delete_data:true. Normal deletion keeps ready/fresh state gates and strict post-delete GPU evidence (see Task.phase); manual GPU detachment is not required when the target is absent and observed shared ownership is fully explained by other instances. This is target reservation release, not a claim that another owner's CUDA memory was reclaimed or the physical card is idle. Explicit cleanup_stuck:true additionally requires mode:force and confirm_data_loss_risk:true; it may take over busy/pending/unknown/stale instances, durably revoke old task leases and reuse an active cleanup task. If the cleanup is unknown, a fresh explicit confirmation returns a queued or running reconciliation task for that cleanup instead of replaying deletion. Explicit administrator cleanup uses live project operation and instance inventory instead of requiring historical operation IDs. Active target operations block release. Initially absent is success without stop/delete or host-wide GPU metrics. Matching native UUID/ownership is required for present guests. Resources and billing reservations are released once while preserving a deleted_at tombstone, historical charges and audit. Offline/403/timeouts are not absence.",
         "parameters": [
           {
             "in": "path",
@@ -6125,7 +6148,7 @@
         "tags": [
           "catalog"
         ],
-        "description": "Items: id (network option ID), node_id, project_name, mode, created_at. node_id narrows options to one node's verified bindings. Use the option project_name with node_id when listing ready images.",
+        "description": "Items: id (network option ID), node_id, project_name, mode, created_at. node_id narrows options to one node's enabled bindings in active pools. Use the option project_name with node_id when listing ready images.",
         "parameters": [
           {
             "in": "query",
@@ -7025,7 +7048,7 @@
         "tags": [
           "instances"
         ],
-        "description": "Ordinary deletion requires an owned stopped, ready instance with fresh state, exact confirm_name and delete_data:true. Manual GPU detachment is not required: ordinary deletion still verifies native identity, durable delete intent and authoritative absence, then fresh post-confirmation complete host evidence (see Task.phase). The narrow known-other-shared-owner exception releases only the absent target's reservations, not another owner's CUDA memory; unknown evidence retains IP/GPU/quota/usage/credit reservations. Explicit cleanup_stuck:true additionally requires mode:force and confirm_data_loss_risk:true and the current owner's existing delete grant (including custom restrictions). Only this explicit DELETE recovery intent bypasses busy/task-barrier, provisioning and freshness gates; standalone member force stop/restart/delete remains forbidden. It reuses the durable cleanup task engine, revokes old task leases, and releases resources only after authoritative native absence. Ordinary deletes never use this recovery path to skip GPU verification. Hidden failed creations and deleted rows remain unavailable. ETag, CSRF and idempotency checks are unchanged; retry uncertain requests with the identical body/key/ETag.",
+        "description": "Ordinary deletion requires an owned stopped, ready instance with fresh state, exact confirm_name and delete_data:true. Manual GPU detachment is not required: ordinary deletion still verifies native identity, durable delete intent and authoritative absence, then fresh post-confirmation complete host evidence (see Task.phase). The narrow known-other-shared-owner exception releases only the absent target's reservations, not another owner's CUDA memory; unknown evidence retains IP/GPU/quota/usage/credit reservations. Explicit cleanup_stuck:true additionally requires mode:force and confirm_data_loss_risk:true and the current owner's existing delete grant (including custom restrictions). Only this explicit DELETE recovery intent bypasses busy/task-barrier, provisioning and freshness gates; standalone member force stop/restart/delete remains forbidden. It reuses the durable cleanup task engine, revokes old task leases, and releases resources only after authoritative native absence. For an unknown cleanup, a fresh explicit confirmation schedules or reuses reconciliation of the original cleanup. Ordinary deletes never use this recovery path to skip GPU verification. Hidden failed creations and deleted rows remain unavailable. ETag, CSRF and idempotency checks are unchanged; retry uncertain requests with the identical body/key/ETag.",
         "parameters": [
           {
             "in": "path",
@@ -14384,6 +14407,24 @@
         ],
         "additionalProperties": false
       },
+      "NetworkBindingView": {
+        "type": "object",
+        "properties": {
+          "id": {"type":"string"},
+          "revision": {"type":"string"},
+          "node_id": {"type":"string"},
+          "network_pool_id": {"type":"string"},
+          "project_name": {"type":"string"},
+          "mode": {"type":"string","enum":["bridge","macvlan","managed_bridge"]},
+          "parent_interface": {"type":["string","null"]},
+          "host_interface": {"type":["string","null"],"description":"Host-side communication link, null for automatic selection."},
+          "incus_network_name": {"type":["string","null"]},
+          "create_task_id": {"type":["string","null"],"description":"Managed macvlan network creation task, not a validation task."},
+          "status": {"type":"string","enum":["active","disabled"]},
+          "validation_status": {"type":"string","enum":["pending","verified","failed"]}
+        },
+        "required": ["id","revision","node_id","network_pool_id","mode","project_name","status","validation_status"]
+      },
       "NetworkBinding": {
         "type": "object",
         "properties": {
@@ -14407,10 +14448,20 @@
             ]
           },
           "parent_interface": {
-            "type": "string"
+            "type": "string",
+            "description": "Required for bridge and macvlan. Container uplink, not the host's macvlan child."
+          },
+          "host_interface": {
+            "type": "string", "maxLength": 15,
+            "description": "macvlan only. Optional bridge-mode child of parent_interface for host communication and ARP. Omit for automatic selection."
+          },
+          "create_incus_network": {
+            "type": "boolean", "default": false,
+            "description": "Only true for a new managed macvlan preset. Requires incus_network_name."
           },
           "incus_network_name": {
-            "type": "string"
+            "type": "string",
+            "description": "Existing managed bridge or new macvlan preset name (1–15 ASCII letters, digits, underscores or hyphens, no leading hyphen). Omit for direct mode."
           }
         },
         "required": [

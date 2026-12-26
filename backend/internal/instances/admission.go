@@ -144,8 +144,8 @@ func admitCreate(ctx context.Context, a *platform.App, db *gorm.DB, owner uint64
 	if spec.GPU.Count > 0 && (spec.InstanceType != "container" || !platform.Bool(image["gpu_ready"])) {
 		return nil, bad("GPU 仅支持已标记为 GPU 就绪的容器镜像。")
 	}
-	if platform.Text(binding["status"]) != "active" || platform.Text(binding["validation_status"]) != "verified" {
-		return nil, conflict("network_unavailable", "网络选项必须已启用且通过验证，请管理员验证后重试。")
+	if platform.Text(binding["status"]) != "active" {
+		return nil, conflict("network_unavailable", "网络绑定已停用，请管理员启用后重试。")
 	}
 	if spec.InstanceType == "virtual-machine" && platform.Text(binding["mode"]) == "macvlan" {
 		return nil, conflict("unsupported_configuration", "虚拟机需要桥接网络，不支持 macvlan。")

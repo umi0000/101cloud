@@ -181,6 +181,7 @@ export const TASK_TYPES: Record<string, string> = {
   'instance.start': '启动实例',
   'instance.stop': '停止实例',
   'monitoring.console.prepare': '准备控制台',
+  'network.macvlan_create': '创建 Incus macvlan 网络',
   'network.validate': '网络验证',
   'node.drain': '节点排空',
   'node.probe': '节点探测',

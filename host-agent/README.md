@@ -129,6 +129,8 @@ GPU 指标由宿主机 `nvidia-smi` 采集。每卡综合负载为 GPU 利用率
 
 网络资源按接口索引和名称关联，不把一张卡的网关或DNS混给其他网卡。默认路由保留IPv4/IPv6、表、metric和ECMP权重；DNS区分resolved per-link、全局配置与本机stub，无法确定时报告错误。Linux路由需iproute2，resolved通过本机D-Bus查询，缺失时保留系统级文件后备但不猜per-link归属。后端可据此选择网卡和网络模板，但不能复制宿主IP或从网段推断可分配地址池。详见使用指南第5.2节。
 
+Linux 上，`network_interfaces` 还可返回已有 macvlan 接口的 `macvlan_parent` 和 `macvlan_mode`。例如 `macvlan0` 上的 `enp14s0` / `bridge` 表示容器应挂到父接口 `enp14s0`，宿主机可在有地址的 `macvlan0` 上验证网段和探测冲突。Agent 仅读取链路信息，不创建或修改接口。旧版 Agent、非 Linux 或无法确认链路时省略这两个字段，不能据此假定是 bridge 模式。
+
 IP 探测请求为 `{"interface":"ens18","address":"192.168.0.112"}`。结果区分发现占用、未发现冲突和未知；`available: true` 仅表示本次未发现冲突，不保证离线设备、DHCP或其他后端没有保留该地址。后端必须维护地址池和并发预留。仅 Linux 支持真实 ARP 探测，需 `CAP_NET_RAW`；更新部署时也要更新 systemd 单元，允许 `AF_PACKET` 和网卡发现所需的 `AF_NETLINK`。不能只替换二进制而沿用旧的地址族限制。详见使用指南第 5.4 节。
 
 原生 API 的版本与扩展以节点 Incus 为准。请求超时不等于操作失败，后端应保存 operation ID 并核对状态，不能盲目重复创建或释放资源。跨节点迁移仍需后端编排连接地址、认证和失败恢复。

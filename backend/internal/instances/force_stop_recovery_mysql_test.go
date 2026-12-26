@@ -175,7 +175,7 @@ func TestMySQLExplicitCleanupTakesStoppedBarrierWithoutRewritingJournal(t *testi
 	if err := db.Table("task_steps").Create(&step).Error; err != nil {
 		t.Fatal(err)
 	}
-	if _, err := admitStuckDelete(a, db, r); err != nil {
+	if _, err := admitStuckDelete(a, db, r, false); err != nil {
 		t.Fatal(err)
 	}
 	current, err := platform.Get(db, "tasks", source.ID, false)

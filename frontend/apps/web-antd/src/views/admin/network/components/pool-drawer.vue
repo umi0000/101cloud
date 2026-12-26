@@ -270,7 +270,7 @@ async function submit() {
     </Form>
     <Alert
       v-if="semanticsChanged"
-      message="修改网关或 DNS 会停用该地址池的全部节点绑定并要求重新验证；已有地址被分配时后端拒绝修改。"
+      message="修改网关或 DNS 会停用该地址池的全部节点绑定，建议重新验证后再启用；已有地址被分配时后端拒绝修改。"
       show-icon
       type="warning"
     />

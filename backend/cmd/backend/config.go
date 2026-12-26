@@ -13,35 +13,40 @@ import (
 	driver "github.com/go-sql-driver/mysql"
 )
 
-func commandConfig(args []string) (string, string, error) {
+type commandOptions struct {
+	command, path string
+}
+
+func commandConfig(args []string) (commandOptions, error) {
+	var opts commandOptions
 	if len(args) == 0 {
-		return "", "", errors.New("usage: backend {install|migrate|serve} [-c config-file]")
+		return opts, errors.New("usage: backend {install|migrate|serve} [-c config-file]")
 	}
 	command := args[0]
 	switch command {
 	case "install", "migrate", "serve":
 	default:
-		return "", "", errors.New("unknown command")
+		return opts, errors.New("unknown command")
 	}
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	file := flags.String("c", "", "configuration file")
+	opts.command = command
+	flags.Func("c", "configuration file", opts.setConfig)
 	if err := flags.Parse(args[1:]); err != nil {
-		return "", "", errors.New("invalid arguments: expected " + command + " [-c config-file]")
+		return opts, errors.New("invalid arguments: expected " + command + " [-c config-file]")
 	}
 	if flags.NArg() != 0 {
-		return "", "", errors.New("unexpected positional arguments")
+		return opts, errors.New("unexpected positional arguments")
 	}
-	empty := false
-	flags.Visit(func(f *flag.Flag) {
-		if f.Name == "c" && *file == "" {
-			empty = true
-		}
-	})
-	if empty {
-		return "", "", errors.New("-c requires a nonempty file path")
+	return opts, nil
+}
+
+func (opts *commandOptions) setConfig(path string) error {
+	if opts.path != "" || path == "" {
+		return errors.New("-c requires one nonempty file path")
 	}
-	return command, *file, nil
+	opts.path = path
+	return nil
 }
 
 // parseConfigFile accepts literal, single-line CLOUD_* assignments, not shell code.

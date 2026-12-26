@@ -376,6 +376,14 @@ func registerTaskReconciliation(a *platform.App, admin *gin.RouterGroup) {
 		if platform.Text(r["status"]) != "unknown" && !stopped {
 			return nil, conflict("task_not_unknown", "Only unknown or force-stopped tasks with retained evidence require reconciliation")
 		}
+		if !stopped && platform.Text(r["task_type"]) == "instance.delete" && platform.Bool(object(r["parameters_redacted"])["cleanup_stuck"]) {
+			out, err := reconcileStuckDelete(platform.DB(c, a), r, false)
+			if err != nil {
+				return nil, err
+			}
+			taskAccepted(c, out)
+			return nil, nil
+		}
 		params := platform.Row{"source_task_id": id, "read_only_force_stop_reconcile": stopped}
 		if !stopped && platform.Text(r["task_type"]) == "instance.creation_cleanup" {
 			params["cleanup_source_revision"] = platform.Text(r["revision"])
@@ -456,7 +464,7 @@ func lifecycle(c *gin.Context, a *platform.App, action string) (any, error) {
 		if action != "delete" || !force || !in.Confirm || !in.DeleteData || in.ConfirmName != platform.Text(r["logical_name"]) {
 			return nil, bad("Stuck cleanup requires force mode, risk, exact name and delete_data confirmation")
 		}
-		out, err := admitStuckDelete(a, platform.DB(c, a), r)
+		out, err := admitStuckDelete(a, platform.DB(c, a), r, c.GetBool("admin"))
 		if err != nil {
 			return nil, err
 		}

@@ -12,13 +12,13 @@ import (
 
 func TestCommandConfig(t *testing.T) {
 	for _, command := range []string{"serve", "install", "migrate"} {
-		got, path, err := commandConfig([]string{command, "-c", "/tmp/config with spaces"})
-		if err != nil || got != command || path != "/tmp/config with spaces" {
-			t.Fatalf("%q %q %v", got, path, err)
+		got, err := commandConfig([]string{command, "-c", "/tmp/config with spaces"})
+		if err != nil || got.command != command || got.path != "/tmp/config with spaces" {
+			t.Fatalf("%+v %v", got, err)
 		}
 	}
 	for _, args := range [][]string{nil, {"unknown"}, {"serve", "-c"}, {"serve", "-c", ""}, {"serve", "extra"}, {"serve", "--port", "8080"}} {
-		if _, _, err := commandConfig(args); err == nil {
+		if _, err := commandConfig(args); err == nil {
 			t.Fatalf("accepted %q", args)
 		}
 	}

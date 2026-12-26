@@ -238,6 +238,11 @@ func planConfigurationSnapshot(r platform.Row) string {
 
 func TestMySQLElasticCreateSnapshotsPlanConfiguration(t *testing.T) {
 	f := newPlanConfigurationFixture(t)
+	f.exec(`UPDATE node_network_bindings SET status='disabled',validation_status='pending' WHERE id=1`)
+	enabled := f.call(true, http.MethodPatch, "/node-network-bindings/1", platform.Row{"status": "active"}, 1, http.StatusOK, "")
+	if enabled["status"] != "active" || enabled["validation_status"] != "pending" {
+		t.Fatal("manual enable must not fabricate verification")
+	}
 	for _, tc := range []struct{ name, node, cap string }{
 		{"node_network_mismatch", "2", "2.5"},
 		{"cap_above_plan", "1", "3.250001"},
